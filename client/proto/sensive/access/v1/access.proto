@@ -60,6 +60,9 @@ message AccessCheckRequest {
   // The operation within the application: a catalog key (`GetSecretValue`)
   // or an SDK route's name (`customer.transactions.list`). Not blank.
   optional string operation = 3;
+
+  // What the operation does with data. Optional: absent reads as an empty
+  // record, every dimension unknown.
   sensive.taxonomy.v1.CapabilityDescriptors capability = 4;
 
   // The application's categories (`sensive.taxonomy.v1.Category`) — what
@@ -125,11 +128,35 @@ message AccessDecision {
   }
 }
 
-// Principal identity for access control decisions. Represents the
-// agent/employee making the request.
+// Who is making the request: a person, or an agent acting alone or for
+// one, as the calling application authenticated them.
+//
+// What arrives here is the application's word, given under its own
+// credential: it verified the caller's credential and passes on what it
+// verified. The credential itself never travels. A token's claims do, which
+// without the token's signature cannot be presented anywhere.
+//
+// The application passes the claims as they are rather than choosing among
+// them. Which claim holds an identity provider's immutable id differs by
+// provider and by kind of token (Entra's `oid`, Google's `sub`), and
+// deciding that is the checker's, not every caller's.
+//
+// The checker requires `email`, which policy is evaluated against.
 message Principal {
-  // Email address of the principal, matching their IdP identity.
+  // The principal's workforce email, matching their identity provider's
+  // record of them.
   optional string email = 1;
+
+  // Who issued the credential the application verified, exactly as the
+  // credential names it: a JSON Web Token's `iss`. Present whenever
+  // `claims` is.
+  optional string issuer = 2;
+
+  // The claims of the credential the application verified, every one of
+  // them, as the issuer wrote them: a JSON Web Token's payload, the
+  // signature left behind. The object's shape is the issuer's. A delegation
+  // arrives here too, as the token's `act` claim (RFC 8693, section 4.1).
+  optional string claims = 3;
 }
 
 // The specific subject the request identifies — the customer whose data is
