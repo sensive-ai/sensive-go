@@ -33,7 +33,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -114,8 +113,7 @@ type Client struct {
 	authorization accessv1.AuthorizationServiceClient
 	// tokens is where each check's token comes from; nil when checks carry
 	// no credential.
-	tokens     *tokenProvider
-	credential credential
+	tokens *tokenProvider
 
 	inFlight   chan struct{}
 	background sync.WaitGroup
@@ -135,7 +133,7 @@ var _ AccessChecker = (*Client)(nil)
 // token SENSIVE_SERVICE_IDENTITY_SOURCE names, or the platform's where it
 // is unset. An environment it cannot read is an error naming the variable
 // (*ConfigError). It logs once what it read, never a token, and warns when
-// a platform was detected whose token checks will go without.
+// checks will carry no token where the service may expect one.
 //
 // The options are gRPC's, for the connection only: a private certificate
 // authority, interceptors, keepalive. They are applied after the client's
@@ -151,82 +149,35 @@ func FromEnv(opts ...grpc.DialOption) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	slog.Info("sensive: configured", s.logAttrs(client.credential.said)...)
-	if client.credential.warning != "" {
-		slog.Warn("sensive: " + client.credential.warning)
+	slog.Info("sensive: configured", s.logAttrs()...)
+	if s.mode != ModeDisabled {
+		if _, warning := s.source.describe(); warning != "" {
+			slog.Warn("sensive: " + warning)
+		}
 	}
 	return client, nil
 }
 
-// noCredential is what a check carries without the client's tokens.
-const noCredential = "checks carry no credential, which a deployment admits only while its front door is off"
-
-// credential is what the client's log says of its checks' credential, and
-// what it warns of: a platform detected whose token checks will go
-// without.
-type credential struct {
-	said    string
-	warning string
-}
-
-// credentialFor is the provider of a client's tokens, nil for none, and
-// what its log says of them. A source the environment names that the
-// client cannot serve is a ConfigError.
-func credentialFor(s settings) (*tokenProvider, credential, error) {
-	source := s.source
-	switch source.reason {
-	case noTokenSet:
-		return nil, credential{said: "no token (" + envTokenSource + " is none)"}, nil
-	case noTokenUndetected:
-		return nil, credential{said: "no token (no Sensive token file, and no platform it carries a token source for)"}, nil
-	case noTokenKubernetes:
-		return nil, credential{
-			said: "no token (Kubernetes, with no Sensive token file)",
-			warning: fmt.Sprintf("on Kubernetes, with no token at %s: %s. Mount a projected service-account token there whose audience is %s, name the source in %s, or set it to none",
-				sensiveTokenFile, noCredential, source.audience, envTokenSource),
-		}, nil
-	case noTokenAmbiguous:
-		return nil, credential{
-			said: "no token (more than one platform it carries a token source for)",
-			warning: fmt.Sprintf("the service looks to run on more than one platform it carries a token source for, so which one checks carry is the service's to say: %s. Name it in %s, or set it to none",
-				noCredential, envTokenSource),
-		}, nil
-	case noTokenHTTP:
-		u, _ := url.Parse(s.dacURL)
-		return nil, credential{
-			said: "no token (the checker is plain http)",
-			warning: fmt.Sprintf("a token source was detected, but %s is http to %s, and a token goes only over https or to a loopback address: %s. Set %s=none to say so",
-				envDACURL, u.Hostname(), noCredential, envTokenSource),
-		}, nil
-	}
-	tokens, err := newTokenProvider(source)
-	if err != nil {
-		return nil, credential{}, err
-	}
-	said := "a token from " + tokens.name
-	if source.detected != "" {
-		said += " (detected: " + source.detected + ")"
-	}
-	return tokens, credential{said: said}, nil
-}
-
-// newClient is the client for settings already resolved.
+// newClient is the client for settings already resolved. A token source the
+// environment names that the client cannot serve is a ConfigError.
 func newClient(s settings, opts ...grpc.DialOption) (*Client, error) {
 	client := &Client{settings: s, inFlight: make(chan struct{}, logOnlyInFlight)}
 	if s.mode == ModeDisabled {
 		return client, nil
 	}
-	tokens, said, err := credentialFor(s)
-	if err != nil {
-		return nil, err
+	if s.source.kind != sourceNone {
+		tokens, err := newTokenProvider(s.source, s.timeout)
+		if err != nil {
+			return nil, err
+		}
+		client.tokens = tokens
 	}
-	client.tokens, client.credential = tokens, said
 	transport := insecure.NewCredentials()
 	if s.secure {
 		transport = credentials.NewClientTLSFromCert(nil, "")
 	}
 	dial := []grpc.DialOption{grpc.WithTransportCredentials(transport)}
-	if tokens != nil && !s.secure {
+	if client.tokens != nil && !s.secure {
 		// A token goes over http only to a loopback checker, and no proxy
 		// the environment names carries it off the host in clear. gRPC
 		// follows no redirect, so it reaches the checker's origin alone.
@@ -265,7 +216,9 @@ func (c *Client) Close() error {
 // context token, when the caller has one, is the request's
 // ContextToken, opaque to the client. The check carries the service's own
 // token as its authorization metadata, and no other: one the context's
-// outgoing metadata carries is not sent.
+// outgoing metadata carries is not sent. The token goes only over the
+// transport security the checker's URL asks for: over https, a dial option
+// that drops TLS fails the check rather than send it in clear.
 //
 //   - ENFORCED: the checker's decision, with its token. A check that does
 //     not get one within the timeout, or fails, is DENY; getting the
@@ -285,39 +238,56 @@ func (c *Client) CheckAccess(ctx context.Context, req *accessv1.AccessCheckReque
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.settings.timeout)
 	defer cancel()
-	ctx, err := c.withCredential(ctx)
+	ctx, call, err := c.credentialed(ctx)
 	if err != nil {
 		source := SourceFailure
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			source = SourceTimeout
 		}
-		return Result{Decision: accessv1.AccessDecision_DENY, Source: source, Err: err}
+		return deny(source, err)
 	}
-	resp, err := c.authorization.CheckAccess(ctx, c.stamped(req, accessv1.Mode_ENFORCED))
+	resp, err := c.authorization.CheckAccess(ctx, c.stamped(req, accessv1.Mode_ENFORCED), call...)
 	return decided(resp, err)
 }
 
-// withCredential is the context a check is sent with: the caller's,
-// carrying the service's token as its authorization metadata, or none, in
-// place of any the caller's outgoing metadata carries. A token that cannot
-// be got from a source the environment names is an error, which never
-// carries a token.
-func (c *Client) withCredential(ctx context.Context) (context.Context, error) {
-	header := ""
-	if c.tokens != nil {
-		var err error
-		if header, err = c.tokens.bearer(ctx, c.settings.timeout); err != nil {
-			return ctx, fmt.Errorf("sensive client: the service's token from %s: %w", c.tokens.name, err)
-		}
+// credentialed is what a check is sent with: the caller's context, without
+// any authorization its outgoing metadata carries, and the service's token,
+// if any, as per-call credentials. A token that cannot be got from a source
+// the environment names is an error, which never carries a token.
+func (c *Client) credentialed(ctx context.Context) (context.Context, []grpc.CallOption, error) {
+	md, _ := metadata.FromOutgoingContext(ctx) // a copy, or nil
+	if md == nil {
+		md = metadata.MD{}
 	}
-	md, _ := metadata.FromOutgoingContext(ctx)
-	md = md.Copy()
 	md.Delete("authorization")
-	if header != "" {
-		md.Set("authorization", header)
+	ctx = metadata.NewOutgoingContext(ctx, md)
+	if c.tokens == nil {
+		return ctx, nil, nil
 	}
-	return metadata.NewOutgoingContext(ctx, md), nil
+	header, err := c.tokens.bearer(ctx)
+	if err != nil {
+		return ctx, nil, fmt.Errorf("sensive client: the service's token from %s: %w", c.tokens.name, err)
+	}
+	if header == "" {
+		return ctx, nil, nil
+	}
+	return ctx, []grpc.CallOption{grpc.PerRPCCredentials(bearerCredentials{header: header, secure: c.settings.secure})}, nil
 }
+
+// bearerCredentials carry the service's token on one check. They require
+// transport security exactly when the checker's URL is https, so gRPC
+// refuses to send a token meant for TLS in clear, whatever transport a dial
+// option sets, and still sends one to a loopback http checker.
+type bearerCredentials struct {
+	header string
+	secure bool
+}
+
+func (b bearerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{"authorization": b.header}, nil
+}
+
+func (b bearerCredentials) RequireTransportSecurity() bool { return b.secure }
 
 // stamped is the request as it is sent: a copy, carrying the environment's
 // environment and the mode.
@@ -354,9 +324,9 @@ func (c *Client) sendInBackground(req *accessv1.AccessCheckRequest) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), c.settings.timeout)
 		defer cancel()
-		ctx, err := c.withCredential(ctx)
+		ctx, call, err := c.credentialed(ctx)
 		if err == nil {
-			_, err = c.authorization.CheckAccess(ctx, req)
+			_, err = c.authorization.CheckAccess(ctx, req, call...)
 		}
 		if err == nil {
 			c.logOnlyFailing.Store(false)
@@ -367,12 +337,14 @@ func (c *Client) sendInBackground(req *accessv1.AccessCheckRequest) {
 	}()
 }
 
+// deny is DENY from source, for the failure behind it.
+func deny(source Source, err error) Result {
+	return Result{Decision: accessv1.AccessDecision_DENY, Source: source, Err: err}
+}
+
 // decided is the result of an ENFORCED check: the checker's decision, or
 // DENY for anything else.
 func decided(resp *accessv1.AccessCheckResponse, err error) Result {
-	deny := func(source Source, err error) Result {
-		return Result{Decision: accessv1.AccessDecision_DENY, Source: source, Err: err}
-	}
 	switch {
 	case status.Code(err) == codes.DeadlineExceeded:
 		return deny(SourceTimeout, fmt.Errorf("sensive client: check access: %w", err))
@@ -395,7 +367,7 @@ func (c *Client) Failed(cause error) Result {
 	if c.settings.mode != ModeEnforced {
 		return notEnforced
 	}
-	return Result{Decision: accessv1.AccessDecision_DENY, Source: SourceFailure, Err: cause}
+	return deny(SourceFailure, cause)
 }
 
 // OwnerID is the owner of the data a request touches, by the backend's own

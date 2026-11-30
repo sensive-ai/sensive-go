@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -49,12 +50,12 @@ func jwtFor(audience string) string {
 }
 
 // fakeSTS is a stand-in for AWS STS's GetWebIdentityToken: it answers each
-// request with the next of its answers, a token or an error's code, and
-// keeps what each asked for.
+// request with the next of its answers, and keeps what each asked for.
 type fakeSTS struct {
-	mu      sync.Mutex
-	answers []string // "token", or an error's code
-	asked   []url.Values
+	mu       sync.Mutex
+	answers  []string // "token", "soon" (one expiring in 25 seconds), or an error's code
+	asked    []url.Values
+	answered int
 }
 
 func (s *fakeSTS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,21 +70,38 @@ func (s *fakeSTS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer, s.answers = s.answers[0], s.answers[1:]
 	}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.answered++
+		s.mu.Unlock()
+	}()
 
 	w.Header().Set("Content-Type", "text/xml")
-	if answer != "token" {
+	life := 5 * time.Minute
+	switch answer {
+	case "token":
+	case "soon":
+		life = 25 * time.Second
+	default:
 		w.WriteHeader(http.StatusBadRequest)
 		fmt.Fprintf(w, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>%s</Code><Message>refused</Message></Error><RequestId>r-1</RequestId></ErrorResponse>`, answer)
 		return
 	}
 	fmt.Fprintf(w, `<GetWebIdentityTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetWebIdentityTokenResult><WebIdentityToken>%s</WebIdentityToken><Expiration>%s</Expiration></GetWebIdentityTokenResult><ResponseMetadata><RequestId>r-1</RequestId></ResponseMetadata></GetWebIdentityTokenResponse>`,
-		jwtFor(r.PostForm.Get("Audience.member.1")), time.Now().Add(5*time.Minute).UTC().Format(time.RFC3339))
+		jwtFor(r.PostForm.Get("Audience.member.1")), time.Now().Add(life).UTC().Format(time.RFC3339))
 }
 
 func (s *fakeSTS) requests() []url.Values {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]url.Values(nil), s.asked...)
+}
+
+// settled reports whether every request has had its answer.
+func (s *fakeSTS) settled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.answered == len(s.asked)
 }
 
 // stubbed points the AWS SDK at a stand-in STS, with static credentials
@@ -188,6 +206,40 @@ func TestARefusalIsHeldSoTheChecksAfterItFailWithItAndDoNotAskSTS(t *testing.T) 
 	}
 	if n := len(stub.requests()); n != 1 {
 		t.Errorf("STS was asked %d times, want once", n)
+	}
+}
+
+func TestARefusalOfABackgroundRefreshIsHeldToo(t *testing.T) {
+	refusals := make([]string, 100)
+	for i := range refusals {
+		refusals[i] = "AccessDenied"
+	}
+	// A token inside the last 30 seconds of its life, which the cache serves
+	// while it asks STS for the next in the background, and STS refusing.
+	stub := stubbed(t, append([]string{"soon"}, refusals...)...)
+	source := newToken(audience, time.Hour)
+	check := func() {
+		t.Helper()
+		if token, err := source.Token(context.Background()); err != nil || token != jwtFor(audience) {
+			t.Fatalf("Token = %q, %v; want the token still held", token, err)
+		}
+	}
+
+	// The first check fetches the token; the second begins a refresh, which
+	// STS refuses.
+	check()
+	check()
+	for len(stub.requests()) < 2 || !stub.settled() {
+		runtime.Gosched()
+	}
+	// Unheld, each check after it would begin another, which reaches STS
+	// within moments.
+	for range 20 {
+		check()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(stub.requests()); n != 2 {
+		t.Errorf("STS was asked %d times, want the token and one refresh", n)
 	}
 }
 

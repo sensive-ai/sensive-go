@@ -22,7 +22,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	sensiveclient "github.com/sensive-ai/sensive-go/client"
@@ -34,13 +33,13 @@ import (
 
 const audience = "https://dac.example.com"
 
-// jwtFor is an identity token for an audience, expiring in an hour, signed
-// with a key nothing checks.
+// jwtFor is the identity token the stand-in gives for an audience: the same
+// for every call, expiring in 2100, signed with a key nothing checks.
 func jwtFor(t *testing.T, audience string) string {
 	t.Helper()
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"aud": audience,
-		"exp": time.Now().Add(time.Hour).Unix(),
+		"exp": 4102444800,
 	}).SignedString([]byte("a key nothing checks"))
 	if err != nil {
 		t.Fatal(err)
@@ -76,21 +75,9 @@ func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
 	asked := metadataServer(t, http.StatusOK)
 	source := newToken(audience)
 
-	var first string
 	for range 3 {
-		token, err := source.Token(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if first == "" {
-			first = token
-		}
-		claims := jwt.MapClaims{}
-		if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
-			t.Fatal(err)
-		}
-		if aud, _ := claims.GetAudience(); len(aud) != 1 || aud[0] != audience || token != first {
-			t.Fatalf("Token's audience is %v; want %s, and the token held", aud, audience)
+		if token, err := source.Token(context.Background()); err != nil || token != jwtFor(t, audience) {
+			t.Fatalf("Token = %q, %v; want the metadata server's token for %s", token, err, audience)
 		}
 	}
 	if n := asked.Load(); n != 1 {
@@ -130,7 +117,8 @@ func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
 	accessv1.RegisterAuthorizationServiceServer(server, c)
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
-	t.Setenv("SENSIVE_DAC_URL", "http://"+lis.Addr().String()+"/api/dac")
+	origin := "http://" + lis.Addr().String()
+	t.Setenv("SENSIVE_DAC_URL", origin+"/api/dac")
 	t.Setenv("SENSIVE_MODE", "ENFORCED")
 	t.Setenv("SENSIVE_SERVICE_IDENTITY_SOURCE", "gcp")
 
@@ -142,7 +130,7 @@ func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
 	if result := client.CheckAccess(context.Background(), &accessv1.AccessCheckRequest{}); !result.Allowed() {
 		t.Fatalf("result = %+v", result)
 	}
-	if got := <-c.carried; len(got) != 1 || !strings.HasPrefix(got[0], "Bearer ") {
-		t.Errorf("the check carried %q, want the metadata server's token", got)
+	if got := <-c.carried; len(got) != 1 || got[0] != "Bearer "+jwtFor(t, origin) {
+		t.Errorf("the check carried %q, want the metadata server's token for %s", got, origin)
 	}
 }
