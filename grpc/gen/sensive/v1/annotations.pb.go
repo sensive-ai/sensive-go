@@ -279,7 +279,7 @@ var File_sensive_v1_annotations_proto protoreflect.FileDescriptor
 const file_sensive_v1_annotations_proto_rawDesc = "" +
 	"\n" +
 	"\x1csensive/v1/annotations.proto\x12\n" +
-	"sensive.v1\x1a\"sensive/taxonomy/v1/taxonomy.proto\x1a google/protobuf/descriptor.proto\"A\n" +
+	"sensive.v1\x1a google/protobuf/descriptor.proto\x1a\"sensive/taxonomy/v1/taxonomy.proto\"A\n" +
 	"\vApplication\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1e\n" +
 	"\n" +

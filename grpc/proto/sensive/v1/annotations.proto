@@ -41,8 +41,8 @@ syntax = "proto3";
 
 package sensive.v1;
 
-import "sensive/taxonomy/v1/taxonomy.proto";
 import "google/protobuf/descriptor.proto";
+import "sensive/taxonomy/v1/taxonomy.proto";
 
 // The Go bindings the Go runtime ships, so a Go service's code generation
 // uses them rather than generating its own: two registrations of one file

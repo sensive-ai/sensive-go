@@ -165,7 +165,9 @@ type AccessCheckRequest struct {
 	Application *string `protobuf:"bytes,2,opt,name=application,proto3,oneof" json:"application,omitempty"`
 	// The operation within the application: a catalog key (`GetSecretValue`)
 	// or an SDK route's name (`customer.transactions.list`). Not blank.
-	Operation  *string                   `protobuf:"bytes,3,opt,name=operation,proto3,oneof" json:"operation,omitempty"`
+	Operation *string `protobuf:"bytes,3,opt,name=operation,proto3,oneof" json:"operation,omitempty"`
+	// What the operation does with data. Optional: absent reads as an empty
+	// record, every dimension unknown.
 	Capability *v1.CapabilityDescriptors `protobuf:"bytes,4,opt,name=capability,proto3" json:"capability,omitempty"`
 	// The application's categories (`sensive.taxonomy.v1.Category`) — what
 	// kind of thing it is. Application-level and optional; absent reads as no
@@ -426,12 +428,34 @@ func (*AccessDecision) Descriptor() ([]byte, []int) {
 	return file_sensive_access_v1_access_proto_rawDescGZIP(), []int{3}
 }
 
-// Principal identity for access control decisions. Represents the
-// agent/employee making the request.
+// Who is making the request: a person, or an agent acting alone or for
+// one, as the calling application authenticated them.
+//
+// What arrives here is the application's word, given under its own
+// credential: it verified the caller's credential and passes on what it
+// verified. The credential itself never travels. A token's claims do, which
+// without the token's signature cannot be presented anywhere.
+//
+// The application passes the claims as they are rather than choosing among
+// them. Which claim holds an identity provider's immutable id differs by
+// provider and by kind of token (Entra's `oid`, Google's `sub`), and
+// deciding that is the checker's, not every caller's.
+//
+// The checker requires `email`, which policy is evaluated against.
 type Principal struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Email address of the principal, matching their IdP identity.
-	Email         *string `protobuf:"bytes,1,opt,name=email,proto3,oneof" json:"email,omitempty"`
+	// The principal's workforce email, matching their identity provider's
+	// record of them.
+	Email *string `protobuf:"bytes,1,opt,name=email,proto3,oneof" json:"email,omitempty"`
+	// Who issued the credential the application verified, exactly as the
+	// credential names it: a JSON Web Token's `iss`. Present whenever
+	// `claims` is.
+	Issuer *string `protobuf:"bytes,2,opt,name=issuer,proto3,oneof" json:"issuer,omitempty"`
+	// The claims of the credential the application verified, every one of
+	// them, as the issuer wrote them: a JSON Web Token's payload, the
+	// signature left behind. The object's shape is the issuer's. A delegation
+	// arrives here too, as the token's `act` claim (RFC 8693, section 4.1).
+	Claims        *string `protobuf:"bytes,3,opt,name=claims,proto3,oneof" json:"claims,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -469,6 +493,20 @@ func (*Principal) Descriptor() ([]byte, []int) {
 func (x *Principal) GetEmail() string {
 	if x != nil && x.Email != nil {
 		return *x.Email
+	}
+	return ""
+}
+
+func (x *Principal) GetIssuer() string {
+	if x != nil && x.Issuer != nil {
+		return *x.Issuer
+	}
+	return ""
+}
+
+func (x *Principal) GetClaims() string {
+	if x != nil && x.Claims != nil {
+		return *x.Claims
 	}
 	return ""
 }
@@ -631,10 +669,14 @@ const file_sensive_access_v1_access_proto_rawDesc = "" +
 	"\x05Value\x12\x0f\n" +
 	"\vUNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ALLOW\x10\x01\x12\b\n" +
-	"\x04DENY\x10\x02\"0\n" +
+	"\x04DENY\x10\x02\"\x80\x01\n" +
 	"\tPrincipal\x12\x19\n" +
-	"\x05email\x18\x01 \x01(\tH\x00R\x05email\x88\x01\x01B\b\n" +
-	"\x06_email\"H\n" +
+	"\x05email\x18\x01 \x01(\tH\x00R\x05email\x88\x01\x01\x12\x1b\n" +
+	"\x06issuer\x18\x02 \x01(\tH\x01R\x06issuer\x88\x01\x01\x12\x1b\n" +
+	"\x06claims\x18\x03 \x01(\tH\x02R\x06claims\x88\x01\x01B\b\n" +
+	"\x06_emailB\t\n" +
+	"\a_issuerB\t\n" +
+	"\a_claims\"H\n" +
 	"\x05Owner\x12\x13\n" +
 	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01\x12\x19\n" +
 	"\x05email\x18\x02 \x01(\tH\x01R\x05email\x88\x01\x01B\x05\n" +
