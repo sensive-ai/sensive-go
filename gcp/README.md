@@ -28,11 +28,10 @@ go get github.com/sensive-ai/sensive-go/gcp
 import _ "github.com/sensive-ai/sensive-go/gcp" // the gcp token source
 ```
 
-Imported, it is the token source with `SENSIVE_SERVICE_IDENTITY_SOURCE`
-unset wherever the client finds GCP: on Cloud Run, a Cloud Run job, App
-Engine or a Compute Engine instance. A service that imports
-`github.com/sensive-ai/sensive-go/aws` too takes whichever platform it runs
-on. The environment can also name it:
+Imported, it is the token source wherever the client finds GCP with
+`SENSIVE_SERVICE_IDENTITY_SOURCE` unset
+([how](../client/README.md#your-services-identity)). The environment can
+also name it:
 
 ```sh
 SENSIVE_DAC_URL=https://dac.<deployment-domain>/api/dac
@@ -42,14 +41,15 @@ SENSIVE_SERVICE_IDENTITY_SOURCE=gcp   # optional where the client finds GCP itse
 Without this module imported, `SENSIVE_SERVICE_IDENTITY_SOURCE=gcp` fails
 `sensiveclient.FromEnv`, naming the module to add.
 
-The service runs where the metadata server answers for its own service
-account: Cloud Run, App Engine, Compute Engine, or GKE with Workload
-Identity. On Kubernetes the client never takes it unnamed, since on GKE
-without Workload Identity the metadata server answers for the node, whose
-identity every pod on it shares: with Workload Identity, name it
-(`SENSIVE_SERVICE_IDENTITY_SOURCE=gcp`); without, mount a projected token
-at `/var/run/secrets/sensive.ai/serviceaccount/token`, which the client
-finds itself.
+The token is for the service account the metadata server answers for. On
+Kubernetes the client takes `gcp` only when it is named, since without
+Workload Identity the metadata server answers for the node, whose identity
+every pod on it shares. With Workload Identity, name `gcp`; without it,
+mount a projected token at
+`/var/run/secrets/sensive.ai/serviceaccount/token`, which the client finds
+itself. Likewise, a Compute Engine instance's service account is every
+workload's on the instance: register it only when the instance runs this
+one service.
 
 Google's Go library reaches the metadata server directly, never through a
 proxy the environment names, so a service behind one needs nothing more.

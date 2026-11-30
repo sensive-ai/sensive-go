@@ -14,12 +14,6 @@
 
 package sensiveclient
 
-// The token a check carries: one the service's own platform signs for it,
-// from the source SENSIVE_SERVICE_IDENTITY_SOURCE names, or the one
-// detected where it is unset. The deployment admits it as one of its
-// service accounts. A token is never logged, and goes nowhere but the
-// checker it was minted for.
-
 import (
 	"context"
 	"errors"
@@ -30,11 +24,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 )
 
 // maxTokenBytes is the most a token, or a token file, may hold. Every
@@ -75,8 +71,8 @@ var companions = struct {
 //
 //	import _ "github.com/sensive-ai/sensive-go/aws"
 //
-// It configures nothing. It panics for any other platform, or for one
-// registered twice.
+// Registering a source does not choose it; the environment does. It panics
+// for any other platform, or for one registered twice.
 func RegisterTokenSource(platform string, newSource func(audience string) TokenSource) {
 	if platform != sourceAWS && platform != sourceGCP {
 		panic(fmt.Sprintf("sensive: no platform token source is named %q", platform))
@@ -123,19 +119,26 @@ type tokenProvider struct {
 	// detected says why the source was detected, for one detected where
 	// SENSIVE_SERVICE_IDENTITY_SOURCE is unset; "" for one it names.
 	detected string
+	// timeout is a check's, which bounds a fetch.
+	timeout time.Duration
+
+	fetches singleflight.Group
 
 	mu sync.Mutex
-	// failing is when a detected source last got no token: zero while it
-	// gets one.
+	// failing is zero while a detected source gives tokens; otherwise it is
+	// when the source last failed or was last asked again.
 	failing time.Time
+	// closed is set once the client is closing, after which no retry starts.
+	closed  bool
 	retries sync.WaitGroup
 }
 
-// newTokenProvider is the provider for a source. A platform's source
-// comes from its companion module, which a service that runs elsewhere
-// leaves out: without it, the source is a ConfigError naming the module.
-func newTokenProvider(s identitySource) (*tokenProvider, error) {
-	p := &tokenProvider{audience: s.audience, detected: s.detected}
+// newTokenProvider is the provider for a source, which is not none. A
+// platform's source comes from its module, which a service that runs
+// elsewhere leaves out: without it, the source is a ConfigError naming the
+// module.
+func newTokenProvider(s identitySource, timeout time.Duration) (*tokenProvider, error) {
+	p := &tokenProvider{audience: s.audience, detected: s.detected, timeout: timeout}
 	switch s.kind {
 	case sourceFile:
 		p.name, p.source = s.path, &fileToken{path: s.path}
@@ -143,112 +146,121 @@ func newTokenProvider(s identitySource) (*tokenProvider, error) {
 		newSource, ok := companion(s.kind)
 		if !ok {
 			return nil, &ConfigError{
-				Variable: envTokenSource,
+				Variable: envIdentitySource,
 				Problem: fmt.Sprintf("is %q: add github.com/sensive-ai/sensive-go/%s and import it once, which fetches %s tokens",
 					s.kind, s.kind, strings.ToUpper(s.kind)),
 			}
 		}
 		p.name, p.source = s.kind, newSource(s.audience)
-	default:
-		return nil, &ConfigError{Variable: envTokenSource, Problem: "names no token source"}
+		if p.source == nil {
+			return nil, &ConfigError{Variable: envIdentitySource, Problem: fmt.Sprintf("is %q: its module made no source", s.kind)}
+		}
 	}
 	return p, nil
 }
 
 // bearer is the authorization metadata a check carries, "" for none. A
 // source the environment names that gets no token fails the check. A
-// detected one leaves the check without one instead, and warns once: a
-// check waits on it no more than half its timeout, and once it has failed
-// it is asked again in the background, at most once a second and for no
-// longer than a check's timeout, until it gets a token.
-func (p *tokenProvider) bearer(ctx context.Context, timeout time.Duration) (string, error) {
+// detected one leaves the check without one instead: a check waits on it
+// no more than half its timeout, and once it has failed, the checks after
+// it go without while it is asked again in the background, at most once
+// per retryDetected, until it gives a token.
+func (p *tokenProvider) bearer(ctx context.Context) (string, error) {
 	if p.detected == "" {
 		return p.authorization(ctx)
 	}
-	p.mu.Lock()
-	if !p.failing.IsZero() {
-		if time.Since(p.failing) >= retryDetected {
-			p.failing = time.Now()
-			p.retries.Add(1)
-			go func() {
-				defer p.retries.Done()
-				retry, cancel := context.WithTimeout(context.Background(), timeout)
-				defer cancel()
-				p.tryDetected(retry)
-			}()
-		}
-		p.mu.Unlock()
+	if p.goWithout() {
 		return "", nil
 	}
-	p.mu.Unlock()
-
-	wait, cancel := context.WithTimeout(ctx, timeout/2)
+	wait, cancel := context.WithTimeout(ctx, p.timeout/2)
 	defer cancel()
 	header, err := p.authorization(wait)
-	switch {
-	case err == nil:
-		p.recovered()
-		return header, nil
-	case ctx.Err() == nil:
-		// The source failed, or the wait for it ran out, which counts as
-		// failing too: the checks after it go without a token rather than
-		// each waiting, and the retry in the background fetches it.
-		p.failed()
+	// A wait that ran out counts as the source failing, so the checks after
+	// it go without rather than each waiting; a caller that gave up says
+	// nothing of the source.
+	if err == nil || ctx.Err() == nil {
+		p.record(err)
 	}
-	return "", nil
+	return header, nil
 }
 
-// tryDetected asks a detected source again, recording whether it gave a
-// token.
-func (p *tokenProvider) tryDetected(ctx context.Context) {
-	if _, err := p.authorization(ctx); err != nil {
-		p.failed()
-		return
-	}
-	p.recovered()
-}
-
-// failed records that the detected source gave no token, warning the first
-// time. The warning names the source, not its error, which a platform's SDK
-// may fill with account details; a source named fails the check with it.
-func (p *tokenProvider) failed() {
+// goWithout reports whether the detected source is failing, so a check goes
+// without its token, and asks the source again in the background once
+// retryDetected has passed since it last failed or was asked.
+func (p *tokenProvider) goWithout() bool {
 	p.mu.Lock()
-	first := p.failing.IsZero()
-	p.failing = time.Now()
-	p.mu.Unlock()
-	if first {
-		slog.Warn("sensive: no token from the detected source; checks carry no credential, which a deployment admits only while its front door is off. Name the source in "+envTokenSource+" to have a check fail with the reason, or set it to none to stop asking for one",
-			slog.String("source", p.name), slog.String("detected", p.detected))
+	defer p.mu.Unlock()
+	if p.failing.IsZero() {
+		return false
 	}
+	if !p.closed && time.Since(p.failing) >= retryDetected {
+		p.failing = time.Now()
+		p.retries.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+			defer cancel()
+			_, err := p.authorization(ctx)
+			p.record(err)
+		})
+	}
+	return true
 }
 
-// recovered records that the detected source gave a token, logging it when
-// it had not.
-func (p *tokenProvider) recovered() {
+// record records whether the detected source gave a token. The client warns
+// when a run of failures begins, naming the source but not its error, which
+// a platform's SDK may fill with account details (a source the environment
+// names fails the check with it), and logs when the run ends.
+func (p *tokenProvider) record(err error) {
 	p.mu.Lock()
 	was := !p.failing.IsZero()
-	p.failing = time.Time{}
+	if err != nil {
+		p.failing = time.Now()
+	} else {
+		p.failing = time.Time{}
+	}
 	p.mu.Unlock()
-	if was {
+	switch {
+	case err != nil && !was:
+		slog.Warn("sensive: no token from the detected source; "+noCredential+". Name the source in "+envIdentitySource+" to have a check fail with the reason, or set it to none to stop asking for one",
+			slog.String("source", p.name), slog.String("detected", p.detected))
+	case err == nil && was:
 		slog.Info("sensive: checks carry a token again", slog.String("source", p.name))
 	}
 }
 
 // authorization is the authorization metadata a check carries: the token,
 // once it is known to be one minted for the checker. Its error never
-// carries the token.
+// carries the token. One fetch runs at a time, on a context of its own the
+// timeout bounds, so a check that stops waiting leaves it to finish for the
+// next; and a check waits no longer than its own context allows, whatever
+// the source does with the context it is given.
 func (p *tokenProvider) authorization(ctx context.Context) (string, error) {
-	token, err := p.source.Token(ctx)
-	if err != nil {
-		return "", err
+	fetched := p.fetches.DoChan("", func() (any, error) {
+		fetch, cancel := context.WithTimeout(context.Background(), p.timeout)
+		defer cancel()
+		return p.source.Token(fetch)
+	})
+	select {
+	case got := <-fetched:
+		if got.Err != nil {
+			return "", got.Err
+		}
+		return bearerFor(got.Val.(string), p.audience)
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	return bearerFor(token, p.audience)
 }
 
-// wait waits for the retries still in the background.
+// wait stops new retries and waits for those still in the background.
 func (p *tokenProvider) wait() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 	p.retries.Wait()
 }
+
+// errNotAJWT is the error for a token that is not a compact JWS of at most
+// maxTokenBytes.
+var errNotAJWT = fmt.Errorf("the token is not a JWT of at most %d bytes", maxTokenBytes)
 
 // bearerFor is the authorization metadata that carries a token, once the
 // token is known to be one minted for the checker: a JWT whose aud names
@@ -256,16 +268,15 @@ func (p *tokenProvider) wait() {
 // token: a token sent where it was not minted for is a credential given
 // away, such as the Kubernetes API token a misnamed file holds.
 func bearerFor(token, audience string) (string, error) {
-	notAJWT := fmt.Errorf("the token is not a JWT of at most %d bytes", maxTokenBytes)
 	if len(token) > maxTokenBytes || !isCompactJWS(token) {
-		return "", notAJWT
+		return "", errNotAJWT
 	}
 	// Read without verifying it: the checker verifies, so an algorithm the
 	// parser does not know is no reason to refuse it. The parser's error,
 	// which may quote the token, is dropped.
 	claims := jwt.MapClaims{}
 	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil && !errors.Is(err, jwt.ErrTokenUnverifiable) {
-		return "", notAJWT
+		return "", errNotAJWT
 	}
 	if aud, err := claims.GetAudience(); err != nil || !slices.Contains(aud, audience) {
 		return "", fmt.Errorf("the token is not for the checker: its audience is not %s", audience)
@@ -276,6 +287,7 @@ func bearerFor(token, audience string) (string, error) {
 // isCompactJWS reports whether a token is a compact JWS and nothing else:
 // three base64url parts, none of them empty. The parser reads the first
 // two, and the metadata carries the third too, so all three are checked.
+// Go's base64 decoder would not do: it skips newlines.
 func isCompactJWS(token string) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -302,40 +314,47 @@ type fileToken struct {
 	readAt time.Time
 }
 
+// Token is the token the file holds, without the whitespace or byte-order
+// mark around it, read again once fileRecheck has passed. The lock is not
+// held while the file is read.
 func (f *fileToken) Token(context.Context) (string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.token != "" && time.Since(f.readAt) < fileRecheck {
-		return f.token, nil
+	token, readAt := f.token, f.readAt
+	f.mu.Unlock()
+	if token != "" && time.Since(readAt) < fileRecheck {
+		return token, nil
 	}
 	text, err := readBounded(f.path)
 	if err != nil {
 		return "", err
 	}
-	token := strings.TrimFunc(text, func(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' })
+	token = strings.TrimFunc(text, func(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' })
 	if token == "" {
 		return "", fmt.Errorf("the token file %s is empty", f.path)
 	}
+	f.mu.Lock()
 	f.token, f.readAt = token, time.Now()
+	f.mu.Unlock()
 	return token, nil
 }
 
 // readBounded is a file's text, read no further than maxTokenBytes. Only a
-// regular file is read: opening a FIFO or a device could block or never
-// end.
+// regular file is read, and it is checked once it is open: opened without
+// blocking, a FIFO or a device in its place is refused rather than waited
+// on, even one swapped in after any earlier look at the path.
 func readBounded(path string) (string, error) {
-	info, err := os.Stat(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", fmt.Errorf("the token file: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return "", fmt.Errorf("the token file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("the token file %s is not a regular file", path)
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("the token file: %w", err)
-	}
-	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxTokenBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("the token file: %w", err)

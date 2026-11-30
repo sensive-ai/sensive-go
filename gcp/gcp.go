@@ -59,9 +59,10 @@ type token struct {
 	held auth.TokenProvider
 }
 
+// newToken is the source for an audience.
 func newToken(audience string) *token {
 	return &token{held: auth.NewCachedTokenProvider(
-		&identity{audience: audience, metadata: metadata.NewClient(nil)},
+		&identity{audience: audience},
 		&auth.CachedTokenProviderOptions{ExpireEarly: refetchBeforeExpiry},
 	)}
 }
@@ -80,12 +81,13 @@ func (t *token) Token(ctx context.Context) (string, error) {
 // in the full format.
 type identity struct {
 	audience string
-	metadata *metadata.Client
 }
 
+// Token is one identity token for the audience, and the expiry it names,
+// from the metadata package's default client.
 func (i *identity) Token(ctx context.Context) (*auth.Token, error) {
 	query := url.Values{"audience": {i.audience}, "format": {"full"}}
-	value, err := i.metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?"+query.Encode())
+	value, err := metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?"+query.Encode())
 	if err != nil {
 		return nil, err
 	}

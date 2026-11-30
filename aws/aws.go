@@ -108,6 +108,9 @@ func newToken(audience string, hold time.Duration) *token {
 	return &token{hold: hold, held: bearer.NewTokenCache(&stsToken{audience: audience}, func(o *bearer.TokenCacheOptions) {
 		o.RefreshBeforeExpires = refetchBeforeExpiry
 		o.RetrieveBearerTokenTimeout = fetchTimeout
+		// A refusal in the background, while the held token still serves,
+		// is held too: no refresh starts within hold of a failed one.
+		o.AsyncRefreshMinimumDelay = hold
 	})}
 }
 
@@ -186,8 +189,7 @@ func (s *stsToken) RetrieveBearerToken(ctx context.Context) (bearer.Token, error
 		return bearer.Token{}, err
 	}
 	out, err := s.ask(ctx, client, durationSeconds)
-	var escalation *types.SessionDurationEscalationException
-	if errors.As(err, &escalation) {
+	if _, ok := errors.AsType[*types.SessionDurationEscalationException](err); ok {
 		out, err = s.ask(ctx, client, shortDurationSeconds)
 	}
 	if err != nil {
@@ -196,13 +198,12 @@ func (s *stsToken) RetrieveBearerToken(ctx context.Context) (bearer.Token, error
 	if aws.ToString(out.WebIdentityToken) == "" {
 		return bearer.Token{}, errors.New("AWS STS answered with no token")
 	}
-	expires := time.Now()
-	if out.Expiration != nil {
-		expires = *out.Expiration
-	}
-	return bearer.Token{Value: *out.WebIdentityToken, CanExpire: true, Expires: expires}, nil
+	// A zero expiry is past, so an answer that gives none is held for no
+	// time.
+	return bearer.Token{Value: *out.WebIdentityToken, CanExpire: true, Expires: aws.ToTime(out.Expiration)}, nil
 }
 
+// ask asks STS for one token for the audience, lasting seconds.
 func (s *stsToken) ask(ctx context.Context, client *sts.Client, seconds int32) (*sts.GetWebIdentityTokenOutput, error) {
 	return client.GetWebIdentityToken(ctx, &sts.GetWebIdentityTokenInput{
 		Audience:         []string{s.audience},
@@ -214,8 +215,7 @@ func (s *stsToken) ask(ctx context.Context, client *sts.Client, seconds int32) (
 // described is STS's error, saying what to do where a deployment can do
 // something.
 func described(err error) error {
-	var disabled *types.OutboundWebIdentityFederationDisabledException
-	if errors.As(err, &disabled) {
+	if _, ok := errors.AsType[*types.OutboundWebIdentityFederationDisabledException](err); ok {
 		return errors.New("AWS STS: outbound web identity federation is off in this AWS account; turn it on with `aws iam enable-outbound-web-identity-federation`")
 	}
 	return fmt.Errorf("AWS STS: %w", err)

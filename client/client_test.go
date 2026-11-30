@@ -25,8 +25,10 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,7 +164,11 @@ func TestTheTargetIsTheURLsHostAndPort(t *testing.T) {
 		"http://localhost":                     {"localhost:80", false},
 		"https://sensive.example.com/api/dac/": {"sensive.example.com:443", true},
 	} {
-		target, secure, err := targetOf(in)
+		u, err := url.Parse(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, secure, err := targetOf(u)
 		if err != nil || target != want.target || secure != want.secure {
 			t.Errorf("targetOf(%q) = %q, %v, %v; want %q, %v", in, target, secure, err, want.target, want.secure)
 		}
@@ -274,6 +280,34 @@ func TestCloseRacesNoBackgroundCheck(t *testing.T) {
 	callers.Wait()
 	if after := len(c.arrived); after != sentBefore {
 		t.Errorf("%d checks were sent after Close returned", after-sentBefore)
+	}
+}
+
+func TestALogOnlyFailureIsLoggedOnceUntilOneSucceeds(t *testing.T) {
+	logged := captureLogs(t)
+	var failing atomic.Bool
+	c := newChecker(func(context.Context) (*accessv1.AccessCheckResponse, error) {
+		if failing.Load() {
+			return nil, status.Error(codes.Unauthenticated, "no credential")
+		}
+		return allow(), nil
+	})
+	client := clientFor(t, map[string]string{"SENSIVE_DAC_URL": serve(t, c, nil), "SENSIVE_MODE": "LOG_ONLY"})
+	check := func() {
+		client.CheckAccess(context.Background(), sampleRequest())
+		client.background.Wait()
+	}
+
+	failing.Store(true)
+	check()
+	check()
+	failing.Store(false)
+	check()
+	failing.Store(true)
+	check()
+
+	if n := strings.Count(logged.String(), "a LOG_ONLY check failed"); n != 2 {
+		t.Errorf("logged %d failures, want one per run of them:\n%s", n, logged)
 	}
 }
 

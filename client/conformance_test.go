@@ -24,9 +24,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	accessv1 "github.com/sensive-ai/sensive-go/client/gen/sensive/access/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -153,35 +151,13 @@ func tokens(t *testing.T, checkerURL string) *strings.Replacer {
 	}
 	token := jwtFor(t, originOf(u))
 	dir := t.TempDir()
-	write := func(name, contents string) string {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
 	return strings.NewReplacer(
 		"$CHECKER", checkerURL,
-		"$TOKEN_FILE", write("token", token+"\n"),
-		"$OTHER_TOKEN_FILE", write("other-token", jwtFor(t, "https://elsewhere.example.com")+"\n"),
+		"$TOKEN_FILE", writeFile(t, dir, "token", token+"\n"),
+		"$OTHER_TOKEN_FILE", writeFile(t, dir, "other-token", jwtFor(t, "https://elsewhere.example.com")+"\n"),
 		"$NO_TOKEN_FILE", filepath.Join(dir, "missing"),
 		"$TOKEN", token,
 	)
-}
-
-// jwtFor is a JWT for an audience, expiring in an hour, signed with a key
-// nothing checks.
-func jwtFor(t *testing.T, audience string) string {
-	t.Helper()
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"aud": audience,
-		"sub": "billing-api",
-		"exp": time.Now().Add(time.Hour).Unix(),
-	}).SignedString([]byte("a key nothing checks"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return token
 }
 
 // fake answers a check as a case's checker does.

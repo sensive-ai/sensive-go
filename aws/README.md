@@ -27,12 +27,10 @@ go get github.com/sensive-ai/sensive-go/aws
 import _ "github.com/sensive-ai/sensive-go/aws" // the aws token source
 ```
 
-Imported, it is the token source with `SENSIVE_SERVICE_IDENTITY_SOURCE`
-unset wherever the client finds AWS: on Lambda, ECS, an EC2 instance, or
-with an AWS web identity, and on Kubernetes only for a pod with an AWS
-identity of its own (IRSA, EKS Pod Identity). A service that imports
-`github.com/sensive-ai/sensive-go/gcp` too takes whichever platform it runs
-on. The environment can also name it:
+Imported, it is the token source wherever the client finds AWS with
+`SENSIVE_SERVICE_IDENTITY_SOURCE` unset
+([how](../client/README.md#your-services-identity)). The environment can
+also name it:
 
 ```sh
 SENSIVE_DAC_URL=https://dac.<deployment-domain>/api/dac
@@ -49,6 +47,11 @@ asks the instance and container credential endpoints through a proxy the
 environment names unless `NO_PROXY` names them, as it does for every AWS
 SDK call in the process: list `169.254.169.254`, `169.254.170.2` and
 `169.254.170.23` there.
+
+The token is for whatever AWS identity the process has. On EC2 with no
+role of the service's own, such as an ECS task with no task role, that is
+the instance's role, which every workload on the instance shares: give the
+service a role of its own before you register it.
 
 ## Set up AWS
 
@@ -94,18 +97,13 @@ Add the service to the deployment's service accounts with:
 
 ## What it asks STS for
 
-Each token is signed with ES384 and lasts five minutes, the longest the
-policy above allows. The next is fetched in the background once a check
-finds the one held within 30 seconds of the expiry STS gave, and one fetch,
-which may take ten seconds at most, serves every check waiting on it. The
-process's AWS credentials are renewed five minutes before they expire, so
-STS always has a session that outlives a token. When the role's AWS session
-ends sooner than five minutes from now, STS refuses a five-minute token,
-and the source asks for a one-minute token instead. A refusal is held for
-a second: every check in that second fails with it, and none asks STS
-again, since STS's requests count against a request quota the account's
-other workloads share. An account with outbound federation off is named
-as such.
+- Each token is signed with ES384 and lasts five minutes, the longest the
+  policy above allows; the next is fetched within 30 seconds of its expiry.
+- When the role's AWS session ends sooner than five minutes from now, the
+  source asks for a one-minute token instead.
+- A refusal is held for a second, in the background too, so a role STS
+  refuses does not spend the request quota the account's other workloads
+  share. An account with outbound federation off is named as such.
 
 ## License
 

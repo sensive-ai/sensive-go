@@ -25,7 +25,7 @@ The client reads its settings from the environment, and only from it:
 | `SENSIVE_ENVIRONMENT` | `PRODUCTION_DATA` or `TEST_DATA`: whether this deployment serves real data | `PRODUCTION_DATA` |
 | `SENSIVE_TIMEOUT_MS` | How long one check may take, in milliseconds | `5000` |
 | `SENSIVE_MODE` | `ENFORCED`, `LOG_ONLY` or `DISABLED` | `ENFORCED` |
-| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `aws`, `gcp`, `file:<path>` or `none` | Detected ([below](#your-services-identity)) |
+| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `file:<path>`, `aws`, `gcp` or `none` | Detected ([below](#your-services-identity)) |
 
 Values are trimmed, an empty value counts as unset, and a value from a
 list is spelled exactly as shown. In `DISABLED` mode no other variable is
@@ -40,11 +40,11 @@ defer client.Close()
 ```
 
 `FromEnv` logs once what it read, and where its token comes from, never a
-token. It takes gRPC dial options for the
-connection only, such as a private certificate authority, interceptors or
-keepalive; they never change where the client connects. Build one client at startup and share it: it is safe for
-concurrent use. `Close` waits for the `LOG_ONLY` checks still in flight and
-closes the connection.
+token. It takes gRPC dial options for the connection only, such as a
+private certificate authority, interceptors or keepalive; they never
+change where the client connects. Build one client at startup and share
+it: it is safe for concurrent use. `Close` waits for the `LOG_ONLY` checks
+still in flight and closes the connection.
 
 ## Your service's identity
 
@@ -73,10 +73,10 @@ Set `SENSIVE_SERVICE_IDENTITY_SOURCE` only to choose otherwise:
 
 | Value | The token |
 |---|---|
+| `file:<path>` | Read from that file, which your platform keeps fresh; read again at most once a second |
 | `aws` | From AWS STS, for the role the service runs as; needs [`github.com/sensive-ai/sensive-go/aws`](../aws/README.md) |
 | `gcp` | From the GCP metadata server, for the service's service account; needs [`github.com/sensive-ai/sensive-go/gcp`](../gcp/README.md). Name it on GKE with Workload Identity, which is never chosen on its own |
-| `file:<path>` | Read from that file, which your platform keeps fresh; read again at most once a second |
-| `none` | No token: checks carry no credential, which a deployment admits only while its front door is off |
+| `none` | No token: checks carry no credential, which a deployment admits only while it accepts checks without one |
 
 A platform's module is added like any other, and imported once, for its
 effect, where the service starts:
@@ -93,27 +93,32 @@ Whatever its source, the token's audience is your checker's origin, the
 scheme, host and port of `SENSIVE_DAC_URL`, and the client sends no token
 minted for another: only a JWT of at most 16 KiB whose `aud` names the
 origin. Any other, such as the Kubernetes API's token in a misnamed file,
-fails the check unsent, and no error or log line quotes a token. It sends a
-token only over HTTPS, or over HTTP to a loopback address, through no
-proxy; a source named for a plain HTTP checker elsewhere fails `FromEnv`.
-A check carries the service's token and no other: an `authorization` entry
-in the context's outgoing metadata is not sent to the checker.
+fails the check unsent, and no error or log line quotes a token. A token
+goes only over HTTPS, or over plain HTTP to a loopback address, which no
+proxy the environment names carries; a source named for a plain HTTP
+checker elsewhere fails `FromEnv`. Over HTTPS, a dial option that takes TLS
+away fails the check rather than send the token in clear. A check carries
+the service's token and no other: an `authorization` entry in the
+context's outgoing metadata is not sent to the checker.
 
-A source the client chose itself never fails a check: when it cannot give
-a token, the check goes without one, and the client warns once, naming the
-source but not its error. A check waits for the token at most half its
-timeout, the source is asked again in the background at most once a
-second, and the client logs when checks carry a token again. A source you
-name fails the check instead, with the reason, which is how to find out why
-a token is missing. Getting a token counts toward the check's timeout.
+Getting a token counts toward the check's timeout: a check waits for it no
+longer than its own timeout, whatever the source is doing, while one fetch
+at a time runs on for the checks after it. A source the client chose
+itself never fails a check: when it cannot give a token, the check goes
+without one, and the client warns, naming the source but not its error. A
+check waits for the token at most half its timeout, the source is asked
+again in the background at most once a second, and the client logs when
+checks carry a token again. A source you name fails the check instead,
+with the reason, which is how to find out why a token is missing.
 
 Your deployment admits the service once you add it as a service account,
-by the token's issuer and the service's exact subject:
+by the token's issuer and the service's exact subject. For AWS and GCP,
+the [`aws`](../aws/README.md#register-the-service-account) and
+[`gcp`](../gcp/README.md#register-the-service-account) modules' READMEs say
+which; for the others:
 
-| Platform | Issuer | Subject |
+| Source | Issuer | Subject |
 |---|---|---|
-| AWS | The account's outbound issuer URL, from `aws iam get-outbound-web-identity-federation-info` | The role's ARN, `arn:aws:iam::<account>:role/<name>` |
-| GCP | `https://accounts.google.com` | The service account's unique ID, from `gcloud iam service-accounts describe <email> --format='value(uniqueId)'` |
 | Kubernetes token file | The cluster's service-account issuer | `system:serviceaccount:<namespace>:<service account>` |
 | SPIRE | The SPIRE server's JWT issuer | The SPIFFE ID |
 
@@ -204,9 +209,9 @@ call happen after `CheckAccess` has returned, and the checker records the
 decision it would have made, marked as not enforced. A check that fails
 before the checker records it, such as one whose token cannot be got, is
 logged, once until a check succeeds, so a rollout shows what `ENFORCED`
-would deny. To introduce Sensive to
-a running service, start in `LOG_ONLY` and switch to `ENFORCED` once the
-access log shows your policies deciding as you intend.
+would deny. To introduce Sensive to a running service, start in `LOG_ONLY`
+and switch to `ENFORCED` once the access log shows your policies deciding
+as you intend.
 
 Act on `result.Decision` alone. `result.Source` says where a result came
 from (`SourceChecker`, `SourceTimeout`, `SourceFailure` or `SourceMode`),
