@@ -235,9 +235,10 @@ checker. Code that takes a `sensiveclient.AccessChecker`, the two methods
 `proto/` is the Dynamic Access Checker's API as a client sees it, with the
 taxonomy it uses. `gen/` holds the Go
 bindings, generated from `proto/`; `buf generate proto` with the module's
-`buf.gen.yaml` reproduces it. The module depends on grpc-go, protobuf, and
-golang-jwt to read a token's audience, and nothing else; a platform's token
-source is in its own module. Its own tests, run with `go test ./...`, read
+`buf.gen.yaml` reproduces it. The module depends on grpc-go and protobuf,
+golang-jwt to read a token's audience, and `golang.org/x/sync` to share one
+fetch of a token among the checks waiting on it, and nothing else; a
+platform's token source is in its own module. Its own tests, run with `go test ./...`, read
 the cases in `testdata/`.
 
 ## License
