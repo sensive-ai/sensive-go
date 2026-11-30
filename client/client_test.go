@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -62,7 +63,8 @@ func sampleRequest() *accessv1.AccessCheckRequest {
 
 // arrival is one check as the fake checker received it.
 type arrival struct {
-	request *accessv1.AccessCheckRequest
+	request       *accessv1.AccessCheckRequest
+	authorization []string // its authorization metadata
 }
 
 // checker is a Dynamic Access Checker that reports each check as it
@@ -82,7 +84,8 @@ func newChecker(answer func(ctx context.Context) (*accessv1.AccessCheckResponse,
 }
 
 func (c *checker) CheckAccess(ctx context.Context, req *accessv1.AccessCheckRequest) (*accessv1.AccessCheckResponse, error) {
-	c.arrived <- arrival{request: req}
+	md, _ := metadata.FromIncomingContext(ctx)
+	c.arrived <- arrival{request: req, authorization: md.Get("authorization")}
 	if c.hold {
 		select {
 		case <-c.release:
@@ -122,10 +125,11 @@ func serve(t *testing.T, c *checker, creds credentials.TransportCredentials) str
 	return scheme + "://" + lis.Addr().String() + "/api/dac"
 }
 
-// clientFor is the client an environment configures.
+// clientFor is the client an environment configures, on a host with no
+// files detection reads, carrying no platform's token source.
 func clientFor(t *testing.T, env map[string]string, opts ...grpc.DialOption) *Client {
 	t.Helper()
-	s, err := settingsFrom(lookupIn(env))
+	s, err := settingsFrom(lookupIn(env), nil, noFiles)
 	if err != nil {
 		t.Fatalf("settings: %v", err)
 	}
@@ -143,6 +147,9 @@ func lookupIn(env map[string]string) func(string) (string, bool) {
 		return v, ok
 	}
 }
+
+// noFiles is a host with none of the files detection reads.
+func noFiles(string) (string, bool) { return "", false }
 
 func TestTheTargetIsTheURLsHostAndPort(t *testing.T) {
 	for in, want := range map[string]struct {
@@ -163,7 +170,7 @@ func TestTheTargetIsTheURLsHostAndPort(t *testing.T) {
 }
 
 func TestARefusalNamesItsVariable(t *testing.T) {
-	_, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_MODE": "OFF"}))
+	_, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_MODE": "OFF"}), nil, noFiles)
 	var refused *ConfigError
 	if !errors.As(err, &refused) || refused.Variable != "SENSIVE_MODE" || !strings.Contains(err.Error(), "SENSIVE_MODE") {
 		t.Fatalf("err = %v, want a ConfigError naming SENSIVE_MODE", err)
