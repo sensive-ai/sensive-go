@@ -111,7 +111,7 @@ func stubbed(t *testing.T, answers ...string) *fakeSTS {
 
 func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
 	stub := stubbed(t)
-	source := newToken(audience, nil)
+	source := newToken(audience, holdRefusal)
 
 	for range 3 {
 		token, err := source.Token(context.Background())
@@ -137,7 +137,7 @@ func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
 
 func TestASessionEndingSoonGetsAOneMinuteToken(t *testing.T) {
 	stub := stubbed(t, "SessionDurationEscalationException")
-	if _, err := newToken(audience, nil).Token(context.Background()); err != nil {
+	if _, err := newToken(audience, holdRefusal).Token(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	asked := stub.requests()
@@ -148,7 +148,7 @@ func TestASessionEndingSoonGetsAOneMinuteToken(t *testing.T) {
 
 func TestFederationTurnedOffSaysHowToTurnItOn(t *testing.T) {
 	stubbed(t, "OutboundWebIdentityFederationDisabledException")
-	_, err := newToken(audience, nil).Token(context.Background())
+	_, err := newToken(audience, holdRefusal).Token(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "aws iam enable-outbound-web-identity-federation") {
 		t.Fatalf("err = %v, want the command that turns federation on", err)
 	}
@@ -158,9 +158,51 @@ func TestNoRegionSaysSo(t *testing.T) {
 	stubbed(t)
 	t.Setenv("AWS_REGION", "")
 	t.Setenv("AWS_DEFAULT_REGION", "")
-	_, err := newToken(audience, nil).Token(context.Background())
+	_, err := newToken(audience, holdRefusal).Token(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "AWS_REGION") {
 		t.Fatalf("err = %v, want one naming AWS_REGION", err)
+	}
+}
+
+func TestARefusalIsHeldSoTheChecksAfterItFailWithItAndDoNotAskSTS(t *testing.T) {
+	stub := stubbed(t, "AccessDenied")
+	// An hour's hold, so the test holds whatever the machine's speed.
+	source := newToken(audience, time.Hour)
+
+	var checks sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 3 {
+		checks.Go(func() {
+			_, err := source.Token(context.Background())
+			errs <- err
+		})
+	}
+	checks.Wait()
+	_, err := source.Token(context.Background())
+	errs <- err
+	close(errs)
+	for err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+			t.Errorf("err = %v, want STS's refusal", err)
+		}
+	}
+	if n := len(stub.requests()); n != 1 {
+		t.Errorf("STS was asked %d times, want once", n)
+	}
+}
+
+func TestSTSIsAskedAgainOnceTheHoldOnARefusalHasPassed(t *testing.T) {
+	stub := stubbed(t, "AccessDenied")
+	source := newToken(audience, 0)
+
+	if _, err := source.Token(context.Background()); err == nil {
+		t.Fatal("want STS's refusal")
+	}
+	if token, err := source.Token(context.Background()); err != nil || token != jwtFor(audience) {
+		t.Fatalf("Token = %q, %v; want STS's token", token, err)
+	}
+	if n := len(stub.requests()); n != 2 {
+		t.Errorf("STS was asked %d times, want twice", n)
 	}
 }
 

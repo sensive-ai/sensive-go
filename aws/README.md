@@ -87,8 +87,10 @@ Add the service to the deployment's service accounts with:
 
 - **Issuer**: the account's issuer URL, from step 1.
 - **Subject**: the `sub` STS puts in the token, the ARN of the IAM principal
-  that asked for it (`arn:aws:iam::<account>:role/<name>` for a role). Read
-  it from a token the service has fetched before you register it.
+  that asked for it (`arn:aws:iam::<account>:role/<name>` for a role), which
+  `aws iam get-role --role-name <name> --query Role.Arn` prints. A token
+  the service fetched is a credential for its checker, so it is not where
+  to read the subject.
 
 ## What it asks STS for
 
@@ -99,8 +101,11 @@ which may take ten seconds at most, serves every check waiting on it. The
 process's AWS credentials are renewed five minutes before they expire, so
 STS always has a session that outlives a token. When the role's AWS session
 ends sooner than five minutes from now, STS refuses a five-minute token,
-and the source asks for a one-minute token instead. An account with
-outbound federation off is named as such.
+and the source asks for a one-minute token instead. A refusal is held for
+a second: every check in that second fails with it, and none asks STS
+again, since STS's requests count against a request quota the account's
+other workloads share. An account with outbound federation off is named
+as such.
 
 ## License
 
