@@ -18,10 +18,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	accessv1 "github.com/sensive-ai/sensive-go/client/gen/sensive/access/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -34,11 +39,20 @@ type corpus struct {
 	Environment []struct {
 		Name     string            `json:"name"`
 		Env      map[string]string `json:"env"`
+		Files    map[string]string `json:"files"`
+		Carries  []string          `json:"carries"`
 		Settings *struct {
 			Mode        string `json:"mode"`
 			DACURL      string `json:"dac_url"`
 			Environment string `json:"environment"`
 			TimeoutMS   int64  `json:"timeout_ms"`
+			TokenSource *struct {
+				Kind     string `json:"kind"`
+				Path     string `json:"path"`
+				Audience string `json:"audience"`
+				Detected bool   `json:"detected"`
+				Reason   string `json:"reason"`
+			} `json:"token_source"`
 		} `json:"settings"`
 		Refuses string `json:"refuses"`
 	} `json:"environment"`
@@ -48,8 +62,9 @@ type corpus struct {
 		Checker string            `json:"checker"`
 		Waits   bool              `json:"waits"`
 		Sent    *struct {
-			Mode        string `json:"mode"`
-			Environment string `json:"environment"`
+			Mode          string  `json:"mode"`
+			Environment   string  `json:"environment"`
+			Authorization *string `json:"authorization"`
 		} `json:"sent"`
 		Result struct {
 			Decision string `json:"decision"`
@@ -84,7 +99,12 @@ func readCorpus(t *testing.T) corpus {
 func TestEnvironmentConformance(t *testing.T) {
 	for _, tc := range readCorpus(t).Environment {
 		t.Run(tc.Name, func(t *testing.T) {
-			s, err := settingsFrom(lookupIn(tc.Env))
+			// The case's host has its files and no other.
+			read := func(path string) (string, bool) {
+				text, ok := tc.Files[path]
+				return text, ok
+			}
+			s, err := settingsFrom(lookupIn(tc.Env), tc.Carries, read)
 			if tc.Refuses != "" {
 				refused, ok := err.(*ConfigError)
 				if !ok || refused.Variable != tc.Refuses {
@@ -106,8 +126,62 @@ func TestEnvironmentConformance(t *testing.T) {
 				s.environment.String() != want.Environment || s.timeout.Milliseconds() != want.TimeoutMS {
 				t.Errorf("settings = %+v, want %+v", s, *want)
 			}
+			source, wantSource := s.source, want.TokenSource
+			if wantSource == nil {
+				t.Fatal("the case names no token source")
+			}
+			if source.kind != wantSource.Kind || string(source.reason) != wantSource.Reason {
+				t.Fatalf("token source = %+v, want %+v", source, *wantSource)
+			}
+			if source.kind != sourceNone && (source.path != wantSource.Path || source.audience != wantSource.Audience ||
+				(source.detected != "") != wantSource.Detected) {
+				t.Errorf("token source = %+v, want %+v", source, *wantSource)
+			}
 		})
 	}
+}
+
+// tokens are the corpus's token placeholders, for a checker's origin:
+// $TOKEN, a JWT signed by nothing the client checks whose aud is the
+// origin, and the files that hold it, one for another audience, and a path
+// where there is no file.
+func tokens(t *testing.T, checkerURL string) *strings.Replacer {
+	t.Helper()
+	u, err := url.Parse(checkerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := jwtFor(t, originOf(u))
+	dir := t.TempDir()
+	write := func(name, contents string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return strings.NewReplacer(
+		"$CHECKER", checkerURL,
+		"$TOKEN_FILE", write("token", token+"\n"),
+		"$OTHER_TOKEN_FILE", write("other-token", jwtFor(t, "https://elsewhere.example.com")+"\n"),
+		"$NO_TOKEN_FILE", filepath.Join(dir, "missing"),
+		"$TOKEN", token,
+	)
+}
+
+// jwtFor is a JWT for an audience, expiring in an hour, signed with a key
+// nothing checks.
+func jwtFor(t *testing.T, audience string) string {
+	t.Helper()
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"aud": audience,
+		"sub": "billing-api",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte("a key nothing checks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
 }
 
 // fake answers a check as a case's checker does.
@@ -141,9 +215,10 @@ func TestCheckConformance(t *testing.T) {
 			// it has returned.
 			c.hold = !tc.Waits
 			checkerURL := serve(t, c, nil)
+			placeholders := tokens(t, checkerURL)
 			env := map[string]string{}
 			for name, value := range tc.Env {
-				env[name] = strings.ReplaceAll(value, "$CHECKER", checkerURL)
+				env[name] = placeholders.Replace(value)
 			}
 			client := clientFor(t, env)
 
@@ -167,6 +242,13 @@ func TestCheckConformance(t *testing.T) {
 				got.request.GetUsage().GetEnvironment().String() != tc.Sent.Environment {
 				t.Errorf("sent mode %s, environment %s; want mode %s, environment %s",
 					got.request.GetMode(), got.request.GetUsage().GetEnvironment(), tc.Sent.Mode, tc.Sent.Environment)
+			}
+			var want []string
+			if tc.Sent.Authorization != nil {
+				want = []string{placeholders.Replace(*tc.Sent.Authorization)}
+			}
+			if !slices.Equal(got.authorization, want) {
+				t.Errorf("sent authorization %q, want %q", got.authorization, want)
 			}
 		})
 	}

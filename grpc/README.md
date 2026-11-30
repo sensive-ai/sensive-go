@@ -231,11 +231,20 @@ The client reads its settings from the environment, and only from it:
 | `SENSIVE_ENVIRONMENT` | `PRODUCTION_DATA` or `TEST_DATA`: whether this deployment serves real data | `PRODUCTION_DATA` |
 | `SENSIVE_TIMEOUT_MS` | How long one check may take, in milliseconds | `5000` |
 | `SENSIVE_MODE` | `ENFORCED`, `LOG_ONLY` or `DISABLED` | `ENFORCED` |
+| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `aws`, `gcp`, `file:<path>` or `none` | Detected |
 
 Values are trimmed, an empty value counts as unset, and a value from a
 list is spelled exactly as shown. In `DISABLED` mode no other variable is
 read. `FromEnv` returns a `*sensiveclient.ConfigError` naming any variable it
 cannot read, and logs once what it read.
+
+Every check carries a token the service's own platform signs for it, so
+the deployment knows which service is asking. On AWS or GCP, import the
+platform's module once, for its effect
+(`import _ "github.com/sensive-ai/sensive-go/aws"`, or `.../gcp`); on
+Kubernetes, mount a projected token for the checker. The client's README
+says [where the token comes from](../client/README.md#your-services-identity)
+and how the deployment admits the service.
 
 To introduce Sensive to a running service, start in `LOG_ONLY` mode: every
 call proceeds without waiting on the checker, and the access log shows

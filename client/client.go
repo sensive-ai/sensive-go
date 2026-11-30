@@ -33,8 +33,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	accessv1 "github.com/sensive-ai/sensive-go/client/gen/sensive/access/v1"
 	taxonomyv1 "github.com/sensive-ai/sensive-go/client/gen/sensive/taxonomy/v1"
@@ -42,6 +44,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -109,6 +112,10 @@ type Client struct {
 	settings      settings
 	conn          *grpc.ClientConn // nil in DISABLED mode
 	authorization accessv1.AuthorizationServiceClient
+	// tokens is where each check's token comes from; nil when checks carry
+	// no credential.
+	tokens     *tokenProvider
+	credential credential
 
 	inFlight   chan struct{}
 	background sync.WaitGroup
@@ -116,14 +123,19 @@ type Client struct {
 	// begun waiting for the others.
 	mu     sync.Mutex
 	closed bool
+	// logOnlyFailing is whether the last LOG_ONLY check failed, so a run of
+	// failures is logged once.
+	logOnlyFailing atomic.Bool
 }
 
 var _ AccessChecker = (*Client)(nil)
 
 // FromEnv returns the client the environment configures (environment.go):
-// the checker in SENSIVE_DAC_URL, in the mode SENSIVE_MODE names. An
-// environment it cannot read is an error naming the variable
-// (*ConfigError). It logs once what it read.
+// the checker in SENSIVE_DAC_URL, in the mode SENSIVE_MODE names, with the
+// token SENSIVE_SERVICE_IDENTITY_SOURCE names, or the platform's where it
+// is unset. An environment it cannot read is an error naming the variable
+// (*ConfigError). It logs once what it read, never a token, and warns when
+// a platform was detected whose token checks will go without.
 //
 // The options are gRPC's, for the connection only: a private certificate
 // authority, interceptors, keepalive. They are applied after the client's
@@ -131,7 +143,7 @@ var _ AccessChecker = (*Client)(nil)
 // they never change where the client connects. The connection is made on
 // the first check.
 func FromEnv(opts ...grpc.DialOption) (*Client, error) {
-	s, err := settingsFrom(os.LookupEnv)
+	s, err := settingsFrom(os.LookupEnv, carriedPlatforms(), readPlatformFile)
 	if err != nil {
 		return nil, err
 	}
@@ -139,8 +151,63 @@ func FromEnv(opts ...grpc.DialOption) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	slog.Info("sensive: configured", s.logAttrs()...)
+	slog.Info("sensive: configured", s.logAttrs(client.credential.said)...)
+	if client.credential.warning != "" {
+		slog.Warn("sensive: " + client.credential.warning)
+	}
 	return client, nil
+}
+
+// noCredential is what a check carries without the client's tokens.
+const noCredential = "checks carry no credential, which a deployment admits only while its front door is off"
+
+// credential is what the client's log says of its checks' credential, and
+// what it warns of: a platform detected whose token checks will go
+// without.
+type credential struct {
+	said    string
+	warning string
+}
+
+// credentialFor is the provider of a client's tokens, nil for none, and
+// what its log says of them. A source the environment names that the
+// client cannot serve is a ConfigError.
+func credentialFor(s settings) (*tokenProvider, credential, error) {
+	source := s.source
+	switch source.reason {
+	case noTokenSet:
+		return nil, credential{said: "no token (" + envTokenSource + " is none)"}, nil
+	case noTokenUndetected:
+		return nil, credential{said: "no token (no Sensive token file, and no platform it carries a token source for)"}, nil
+	case noTokenKubernetes:
+		return nil, credential{
+			said: "no token (Kubernetes, with no Sensive token file)",
+			warning: fmt.Sprintf("on Kubernetes, with no token at %s: %s. Mount a projected service-account token there whose audience is %s, name the source in %s, or set it to none",
+				sensiveTokenFile, noCredential, source.audience, envTokenSource),
+		}, nil
+	case noTokenAmbiguous:
+		return nil, credential{
+			said: "no token (more than one platform it carries a token source for)",
+			warning: fmt.Sprintf("the service looks to run on more than one platform it carries a token source for, so which one checks carry is the service's to say: %s. Name it in %s, or set it to none",
+				noCredential, envTokenSource),
+		}, nil
+	case noTokenHTTP:
+		u, _ := url.Parse(s.dacURL)
+		return nil, credential{
+			said: "no token (the checker is plain http)",
+			warning: fmt.Sprintf("a token source was detected, but %s is http to %s, and a token goes only over https or to a loopback address: %s. Set %s=none to say so",
+				envDACURL, u.Hostname(), noCredential, envTokenSource),
+		}, nil
+	}
+	tokens, err := newTokenProvider(source)
+	if err != nil {
+		return nil, credential{}, err
+	}
+	said := "a token from " + tokens.name
+	if source.detected != "" {
+		said += " (detected: " + source.detected + ")"
+	}
+	return tokens, credential{said: said}, nil
 }
 
 // newClient is the client for settings already resolved.
@@ -149,11 +216,22 @@ func newClient(s settings, opts ...grpc.DialOption) (*Client, error) {
 	if s.mode == ModeDisabled {
 		return client, nil
 	}
+	tokens, said, err := credentialFor(s)
+	if err != nil {
+		return nil, err
+	}
+	client.tokens, client.credential = tokens, said
 	transport := insecure.NewCredentials()
 	if s.secure {
 		transport = credentials.NewClientTLSFromCert(nil, "")
 	}
 	dial := []grpc.DialOption{grpc.WithTransportCredentials(transport)}
+	if tokens != nil && !s.secure {
+		// A token goes over http only to a loopback checker, and no proxy
+		// the environment names carries it off the host in clear. gRPC
+		// follows no redirect, so it reaches the checker's origin alone.
+		dial = append(dial, grpc.WithNoProxy())
+	}
 	dial = append(dial, opts...)
 	conn, err := grpc.NewClient(s.target, dial...)
 	if err != nil {
@@ -172,6 +250,9 @@ func (c *Client) Close() error {
 	c.closed = true
 	c.mu.Unlock()
 	c.background.Wait()
+	if c.tokens != nil {
+		c.tokens.wait()
+	}
 	if c.conn == nil {
 		return nil
 	}
@@ -182,12 +263,17 @@ func (c *Client) Close() error {
 // or DENY. The client sends the request with the environment's
 // SENSIVE_ENVIRONMENT and the mode, whatever the request carried. The
 // context token, when the caller has one, is the request's
-// ContextToken, opaque to the client.
+// ContextToken, opaque to the client. The check carries the service's own
+// token as its authorization metadata, and no other: one the context's
+// outgoing metadata carries is not sent.
 //
 //   - ENFORCED: the checker's decision, with its token. A check that does
-//     not get one within the timeout, or fails, is DENY.
+//     not get one within the timeout, or fails, is DENY; getting the
+//     service's token counts toward the timeout.
 //   - LOG_ONLY: ALLOW, at once. The check is sent in the background, and
-//     the checker records what it would have decided.
+//     the checker records what it would have decided. A check that fails,
+//     such as one whose token cannot be got, is logged, once until one
+//     succeeds, so a rollout shows what ENFORCED would deny.
 //   - DISABLED: ALLOW, at once. Nothing is sent.
 func (c *Client) CheckAccess(ctx context.Context, req *accessv1.AccessCheckRequest) Result {
 	switch c.settings.mode {
@@ -199,8 +285,38 @@ func (c *Client) CheckAccess(ctx context.Context, req *accessv1.AccessCheckReque
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.settings.timeout)
 	defer cancel()
+	ctx, err := c.withCredential(ctx)
+	if err != nil {
+		source := SourceFailure
+		if ctx.Err() == context.DeadlineExceeded {
+			source = SourceTimeout
+		}
+		return Result{Decision: accessv1.AccessDecision_DENY, Source: source, Err: err}
+	}
 	resp, err := c.authorization.CheckAccess(ctx, c.stamped(req, accessv1.Mode_ENFORCED))
 	return decided(resp, err)
+}
+
+// withCredential is the context a check is sent with: the caller's,
+// carrying the service's token as its authorization metadata, or none, in
+// place of any the caller's outgoing metadata carries. A token that cannot
+// be got from a source the environment names is an error, which never
+// carries a token.
+func (c *Client) withCredential(ctx context.Context) (context.Context, error) {
+	header := ""
+	if c.tokens != nil {
+		var err error
+		if header, err = c.tokens.bearer(ctx, c.settings.timeout); err != nil {
+			return ctx, fmt.Errorf("sensive client: the service's token from %s: %w", c.tokens.name, err)
+		}
+	}
+	md, _ := metadata.FromOutgoingContext(ctx)
+	md = md.Copy()
+	md.Delete("authorization")
+	if header != "" {
+		md.Set("authorization", header)
+	}
+	return metadata.NewOutgoingContext(ctx, md), nil
 }
 
 // stamped is the request as it is sent: a copy, carrying the environment's
@@ -238,7 +354,16 @@ func (c *Client) sendInBackground(req *accessv1.AccessCheckRequest) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), c.settings.timeout)
 		defer cancel()
-		_, _ = c.authorization.CheckAccess(ctx, req)
+		ctx, err := c.withCredential(ctx)
+		if err == nil {
+			_, err = c.authorization.CheckAccess(ctx, req)
+		}
+		if err == nil {
+			c.logOnlyFailing.Store(false)
+		} else if !c.logOnlyFailing.Swap(true) {
+			slog.Warn("sensive: a LOG_ONLY check failed, and the checker recorded nothing; logged once until one succeeds",
+				slog.String("error", err.Error()))
+		}
 	}()
 }
 

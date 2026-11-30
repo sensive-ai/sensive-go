@@ -25,6 +25,7 @@ The client reads its settings from the environment, and only from it:
 | `SENSIVE_ENVIRONMENT` | `PRODUCTION_DATA` or `TEST_DATA`: whether this deployment serves real data | `PRODUCTION_DATA` |
 | `SENSIVE_TIMEOUT_MS` | How long one check may take, in milliseconds | `5000` |
 | `SENSIVE_MODE` | `ENFORCED`, `LOG_ONLY` or `DISABLED` | `ENFORCED` |
+| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `aws`, `gcp`, `file:<path>` or `none` | Detected ([below](#your-services-identity)) |
 
 Values are trimmed, an empty value counts as unset, and a value from a
 list is spelled exactly as shown. In `DISABLED` mode no other variable is
@@ -38,11 +39,103 @@ if err != nil {
 defer client.Close()
 ```
 
-`FromEnv` logs once what it read. It takes gRPC dial options for the
+`FromEnv` logs once what it read, and where its token comes from, never a
+token. It takes gRPC dial options for the
 connection only, such as a private certificate authority, interceptors or
 keepalive; they never change where the client connects. Build one client at startup and share it: it is safe for
 concurrent use. `Close` waits for the `LOG_ONLY` checks still in flight and
 closes the connection.
+
+## Your service's identity
+
+Every check carries a token your service's own platform signs for it, as
+`authorization` metadata, so your Sensive deployment knows which service is
+asking. Sensive issues nothing: there is no API key to store or rotate.
+With `SENSIVE_SERVICE_IDENTITY_SOURCE` unset, the client uses the first of
+these that holds, reading only the environment and the host's files, never
+the network:
+
+1. **A token file at `/var/run/secrets/sensive.ai/serviceaccount/token`.**
+   A Kubernetes pod mounts one as a projected service-account token, and
+   SPIRE's spiffe-helper can write a JWT-SVID there.
+2. **On Kubernetes without that file, the pod's own AWS identity** (IRSA or
+   EKS Pod Identity) when the service imports the AWS module; otherwise no
+   token, since a platform's credentials in a pod may be its node's, which
+   every pod on the node shares.
+3. **Of the platforms whose module the service imports, the one it runs
+   on.** `aws` is recognised by the variables AWS sets for Lambda, ECS and a
+   web identity, or an EC2 machine's firmware; `gcp` by the variables Google
+   sets for Cloud Run, Cloud Run jobs and App Engine, or a Compute Engine
+   machine's firmware. On none of them, no token; on more than one, no
+   token either, and the client warns that you name it.
+
+Set `SENSIVE_SERVICE_IDENTITY_SOURCE` only to choose otherwise:
+
+| Value | The token |
+|---|---|
+| `aws` | From AWS STS, for the role the service runs as; needs [`github.com/sensive-ai/sensive-go/aws`](../aws/README.md) |
+| `gcp` | From the GCP metadata server, for the service's service account; needs [`github.com/sensive-ai/sensive-go/gcp`](../gcp/README.md). Name it on GKE with Workload Identity, which is never chosen on its own |
+| `file:<path>` | Read from that file, which your platform keeps fresh; read again at most once a second |
+| `none` | No token: checks carry no credential, which a deployment admits only while its front door is off |
+
+A platform's module is added like any other, and imported once, for its
+effect, where the service starts:
+
+```go
+import _ "github.com/sensive-ai/sensive-go/aws" // the aws token source
+```
+
+It fetches the token with the platform's own SDK, which finds the service's
+credentials, holds the token and fetches the next before it expires. Naming
+`aws` or `gcp` without its module fails `FromEnv`, naming the module to add.
+
+Whatever its source, the token's audience is your checker's origin, the
+scheme, host and port of `SENSIVE_DAC_URL`, and the client sends no token
+minted for another: only a JWT of at most 16 KiB whose `aud` names the
+origin. Any other, such as the Kubernetes API's token in a misnamed file,
+fails the check unsent, and no error or log line quotes a token. It sends a
+token only over HTTPS, or over HTTP to a loopback address, through no
+proxy; a source named for a plain HTTP checker elsewhere fails `FromEnv`.
+A check carries the service's token and no other: an `authorization` entry
+in the context's outgoing metadata is not sent to the checker.
+
+A source the client chose itself never fails a check: when it cannot give
+a token, the check goes without one, and the client warns once, naming the
+source but not its error. A check waits for the token at most half its
+timeout, the source is asked again in the background at most once a
+second, and the client logs when checks carry a token again. A source you
+name fails the check instead, with the reason, which is how to find out why
+a token is missing. Getting a token counts toward the check's timeout.
+
+Your deployment admits the service once you add it as a service account,
+by the token's issuer and the service's exact subject:
+
+| Platform | Issuer | Subject |
+|---|---|---|
+| AWS | The account's outbound issuer URL, from `aws iam get-outbound-web-identity-federation-info` | The role's ARN, `arn:aws:iam::<account>:role/<name>` |
+| GCP | `https://accounts.google.com` | The service account's unique ID, from `gcloud iam service-accounts describe <email> --format='value(uniqueId)'` |
+| Kubernetes token file | The cluster's service-account issuer | `system:serviceaccount:<namespace>:<service account>` |
+| SPIRE | The SPIRE server's JWT issuer | The SPIFFE ID |
+
+A pod that mounts the token for the client to find:
+
+```yaml
+spec:
+  containers:
+    - name: app
+      volumeMounts:
+        - name: sensive-token
+          mountPath: /var/run/secrets/sensive.ai/serviceaccount
+          readOnly: true
+  volumes:
+    - name: sensive-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              path: token
+              audience: https://dac.<deployment-domain>
+              expirationSeconds: 3600
+```
 
 ## Checking access
 
@@ -108,7 +201,10 @@ on every check, whatever the request carries.
 
 In `LOG_ONLY` mode the caller never waits on Sensive: the connection and the
 call happen after `CheckAccess` has returned, and the checker records the
-decision it would have made, marked as not enforced. To introduce Sensive to
+decision it would have made, marked as not enforced. A check that fails
+before the checker records it, such as one whose token cannot be got, is
+logged, once until a check succeeds, so a rollout shows what `ENFORCED`
+would deny. To introduce Sensive to
 a running service, start in `LOG_ONLY` and switch to `ENFORCED` once the
 access log shows your policies deciding as you intend.
 
@@ -134,9 +230,10 @@ checker. Code that takes a `sensiveclient.AccessChecker`, the two methods
 `proto/` is the Dynamic Access Checker's API as a client sees it, with the
 taxonomy it uses. `gen/` holds the Go
 bindings, generated from `proto/`; `buf generate proto` with the module's
-`buf.gen.yaml` reproduces it. The module depends on grpc-go and protobuf
-and nothing else. Its own tests, run with `go test ./...`, read the cases in
-`testdata/`.
+`buf.gen.yaml` reproduces it. The module depends on grpc-go, protobuf, and
+golang-jwt to read a token's audience, and nothing else; a platform's token
+source is in its own module. Its own tests, run with `go test ./...`, read
+the cases in `testdata/`.
 
 ## License
 
