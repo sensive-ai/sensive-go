@@ -47,7 +47,7 @@ import (
 
 func init() {
 	sensiveclient.RegisterTokenSource("aws", func(audience string) sensiveclient.TokenSource {
-		return newToken(audience, nil)
+		return newToken(audience, holdRefusal)
 	})
 }
 
@@ -80,20 +80,32 @@ const renewCredentialsBeforeExpiry = 5 * time.Minute
 // that began it stops waiting, so the next check finds it.
 const fetchTimeout = 10 * time.Second
 
+// holdRefusal is how long a refusal is held: every check in that time
+// fails with it, and none asks STS again. STS's requests count against a
+// request quota the AWS account's other workloads share, so a fleet whose
+// role STS refuses must not ask again with every check.
+const holdRefusal = time.Second
+
 // token is the token for the checker's origin, held in the cache the AWS
 // SDK's runtime holds its own bearer tokens in: one fetch serves every
 // check waiting on it, and the next is fetched in the background once the
 // wall clock is within refetchBeforeExpiry of the expiry STS gave, so a
-// Lambda thawed past it fetches anew.
+// Lambda thawed past it fetches anew. The cache remembers no failure, so
+// the source holds a refusal itself, for hold.
 type token struct {
 	held *bearer.TokenCache
+	hold time.Duration
+
+	mu        sync.Mutex
+	refused   error
+	refusedAt time.Time
 }
 
-// newToken is the source for an audience. The STS client is made on the
-// first fetch, from the environment's region and credentials, with the
-// options a test gives.
-func newToken(audience string, options []func(*config.LoadOptions) error) *token {
-	return &token{held: bearer.NewTokenCache(&stsToken{audience: audience, options: options}, func(o *bearer.TokenCacheOptions) {
+// newToken is the source for an audience, holding a refusal for hold. The
+// STS client is made on the first fetch, from the environment's region and
+// credentials.
+func newToken(audience string, hold time.Duration) *token {
+	return &token{hold: hold, held: bearer.NewTokenCache(&stsToken{audience: audience}, func(o *bearer.TokenCacheOptions) {
 		o.RefreshBeforeExpires = refetchBeforeExpiry
 		o.RetrieveBearerTokenTimeout = fetchTimeout
 	})}
@@ -102,21 +114,35 @@ func newToken(audience string, options []func(*config.LoadOptions) error) *token
 // Token is the token. An error says what failed, and never carries a
 // credential.
 func (t *token) Token(ctx context.Context) (string, error) {
+	t.mu.Lock()
+	if t.refused != nil && time.Since(t.refusedAt) < t.hold {
+		refused := t.refused
+		t.mu.Unlock()
+		return "", refused
+	}
+	t.mu.Unlock()
+
 	held, err := t.held.RetrieveBearerToken(ctx)
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if err != nil {
 		// The cache's own words around the fetch's error say nothing more.
 		if cause := errors.Unwrap(err); cause != nil {
 			err = cause
 		}
+		// A check that stopped waiting is no refusal: its fetch goes on.
+		if ctx.Err() == nil {
+			t.refused, t.refusedAt = err, time.Now()
+		}
 		return "", err
 	}
+	t.refused = nil
 	return held.Value, nil
 }
 
 // stsToken fetches a token from STS.
 type stsToken struct {
 	audience string
-	options  []func(*config.LoadOptions) error
 
 	mu     sync.Mutex
 	client *sts.Client
@@ -129,12 +155,11 @@ func (s *stsToken) sts(ctx context.Context) (*sts.Client, error) {
 	if s.client != nil {
 		return s.client, nil
 	}
-	options := append([]func(*config.LoadOptions) error{
+	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithCredentialsCacheOptions(func(o *aws.CredentialsCacheOptions) {
 			o.ExpiryWindow = renewCredentialsBeforeExpiry
 		}),
-	}, s.options...)
-	cfg, err := config.LoadDefaultConfig(ctx, options...)
+	)
 	if err != nil {
 		return nil, fmt.Errorf("AWS STS: the AWS configuration: %w", err)
 	}
