@@ -11,12 +11,16 @@ Access Checker, and let the call through or refuse it.
 
 ```bash
 go get github.com/sensive-ai/sensive-go/grpc
+go get github.com/sensive-ai/sensive-go/identity/aws   # the platform the service runs on
 ```
 
 ```go
 import (
     sensivegrpc "github.com/sensive-ai/sensive-go/grpc"
-    // The client: OwnerID and OwnerEmail, and a Checker of your own.
+    // The service's identity on its platform: here AWS.
+    sensiveaws "github.com/sensive-ai/sensive-go/identity/aws"
+    // The client: OwnerID and OwnerEmail, Detect and NoIdentity, and a
+    // Checker of your own.
     sensiveclient "github.com/sensive-ai/sensive-go/client"
     // The request types: the Owner an owner lookup returns.
     accessv1 "github.com/sensive-ai/sensive-go/client/gen/sensive/access/v1"
@@ -189,7 +193,7 @@ sensivegrpc.Owner(ledgerpb.Transactions_Transfer_FullMethodName,
 ## 4. Install the interceptors
 
 ```go
-gate, err := sensivegrpc.FromEnv(principal, sensivegrpc.OwnerLookup(owner))
+gate, err := sensivegrpc.FromEnv(sensiveaws.Identity(), principal, sensivegrpc.OwnerLookup(owner))
 if err != nil {
     log.Fatal(err)
 }
@@ -206,6 +210,10 @@ if err := gate.Verify(server); err != nil {
 }
 ```
 
+- **The first argument is the service's identity**, which the checks
+  carry: here the AWS role it runs as, from
+  `github.com/sensive-ai/sensive-go/identity/aws`. Step 5 says which to
+  pass.
 - **Chain the interceptors after your authentication**, so the resolver
   sees an authenticated call.
 - **`Verify`** runs once, after every service is registered and before
@@ -216,10 +224,11 @@ if err := gate.Verify(server); err != nil {
   `sensive_coverage gated=N ungated=M ungated_methods=[...]`.
 - **`Close`**, once the server has stopped, closes the client the
   interceptors built, first sending the `LOG_ONLY` checks still in flight.
-- **`New(cfg, opts...)`** is `FromEnv` with a `Config`: the resolver, a
-  `Logger` (default `slog.Default()`), and a `Checker` to use in place of
-  the client `FromEnv` builds, such as one `sensiveclient.FromEnv` built with dial
-  options, or a stand-in for tests. A `Checker` you pass is yours to close.
+- **`New(cfg, opts...)`** builds the interceptors from a `Config`: the
+  resolver, a `Logger` (default `slog.Default()`), and the `Checker` they
+  ask, which is required: a client `sensiveclient.FromEnv` built, with dial
+  options of its own or shared with other code, or a stand-in for tests. A
+  `Checker` you pass is yours to close.
 
 ## 5. Configure the deployment
 
@@ -231,7 +240,7 @@ The client reads its settings from the environment, and only from it:
 | `SENSIVE_ENVIRONMENT` | `PRODUCTION_DATA` or `TEST_DATA`: whether this deployment serves real data | `PRODUCTION_DATA` |
 | `SENSIVE_TIMEOUT_MS` | How long one check may take, in milliseconds | `5000` |
 | `SENSIVE_MODE` | `ENFORCED`, `LOG_ONLY` or `DISABLED` | `ENFORCED` |
-| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `aws`, `gcp`, `file:<path>` or `none` | Detected |
+| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `file:<path>`, `none`, or one of the platforms the service passes to `FromEnv`, such as `aws` | Detected |
 
 Values are trimmed, an empty value counts as unset, and a value from a
 list is spelled exactly as shown. In `DISABLED` mode no other variable is
@@ -239,11 +248,13 @@ read. `FromEnv` returns a `*sensiveclient.ConfigError` naming any variable it
 cannot read, and logs once what it read.
 
 Every check carries a token the service's own platform signs for it, so
-the deployment knows which service is asking. On AWS or GCP, import the
-platform's module once, for its effect
-(`import _ "github.com/sensive-ai/sensive-go/aws"`, or `.../gcp`); on
-Kubernetes, mount a projected token for the checker. The client's README
-says [where the token comes from](../client/README.md#your-services-identity)
+the deployment knows which service is asking. Pass `FromEnv` the identity
+of the platform the service runs on: `sensiveaws.Identity()` from
+`github.com/sensive-ai/sensive-go/identity/aws`, `sensivegcp.Identity()`
+from `.../identity/gcp`, both in `sensiveclient.Detect(...)` for a service
+that runs on either, or `sensiveclient.NoIdentity()` on Kubernetes, where
+you mount a projected token for the checker. The client's README says
+[where the token comes from](../client/README.md#your-services-identity)
 and how the deployment admits the service.
 
 To introduce Sensive to a running service, start in `LOG_ONLY` mode: every

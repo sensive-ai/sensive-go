@@ -108,29 +108,40 @@ func (a *Actor) PolicyEmail() string {
 // product's traffic. A panic is recovered and treated as no actor.
 type PrincipalResolver func(ctx context.Context, md metadata.MD, fullMethod string) *Actor
 
-// Config is what code configures: the principal resolver, and optionally
-// the client the interceptor asks and its logger. Everything about the
-// deployment, the checker, the environment, the timeout and the mode, is
-// the client's, read from the environment every Sensive SDK reads
-// (the client module's README, "Configuration"). The application and its
-// categories are declared in the service's own proto options, with the
-// rest of the annotation.
+// Config is what code configures: the principal resolver, the client the
+// interceptor asks, and its logger. Everything about the deployment, the
+// checker, the environment, the timeout and the mode, is the client's,
+// read from the environment every Sensive SDK reads (the client module's
+// README, "Configuration"). The application and its categories are
+// declared in the service's own proto options, with the rest of the
+// annotation.
 type Config struct {
 	// PrincipalResolver classifies each call. Required.
 	PrincipalResolver PrincipalResolver
 	// Checker is the client the interceptor asks: a sensiveclient.Client from
-	// sensiveclient.FromEnv, shared with other code or built with gRPC dial options
-	// of its own, or a stand-in for tests. Unset, the interceptor builds
-	// one with sensiveclient.FromEnv.
+	// sensiveclient.FromEnv, shared with other code or built with gRPC dial
+	// options of its own, or a stand-in for tests. Required; FromEnv builds
+	// one.
 	Checker sensiveclient.AccessChecker
 	// Logger receives the interceptor's log lines. Defaults to slog's.
 	Logger *slog.Logger
 }
 
-// FromEnv builds the interceptor from the principal resolver and the
-// options, such as the owner lookup, with the client the environment
-// configures (sensiveclient.FromEnv): an environment the client cannot read is an
-// error naming the variable.
-func FromEnv(resolver PrincipalResolver, opts ...Option) (*Interceptor, error) {
-	return New(Config{PrincipalResolver: resolver}, opts...)
+// FromEnv builds the interceptor from the service's identity, the
+// principal resolver and the options, such as the owner lookup, with the
+// client the environment configures (sensiveclient.FromEnv), which the
+// interceptor closes: an environment the client cannot read is an error
+// naming the variable.
+func FromEnv(identity sensiveclient.Identity, resolver PrincipalResolver, opts ...Option) (*Interceptor, error) {
+	client, err := sensiveclient.FromEnv(identity)
+	if err != nil {
+		return nil, err
+	}
+	i, err := New(Config{PrincipalResolver: resolver, Checker: client}, opts...)
+	if err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	i.own = client
+	return i, nil
 }

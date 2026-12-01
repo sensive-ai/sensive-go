@@ -152,6 +152,9 @@ func New(cfg Config, opts ...Option) (*Interceptor, error) {
 	if cfg.PrincipalResolver == nil {
 		return nil, errors.New("sensive: a principal resolver is required; it is what keeps the product's traffic outside Sensive's path")
 	}
+	if cfg.Checker == nil {
+		return nil, errors.New("sensive: a checker is required: a client from sensiveclient.FromEnv, or use sensivegrpc.FromEnv, which builds one")
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -161,19 +164,12 @@ func New(cfg Config, opts ...Option) (*Interceptor, error) {
 			return nil, err
 		}
 	}
-	if i.checker == nil {
-		client, err := sensiveclient.FromEnv()
-		if err != nil {
-			return nil, err
-		}
-		i.checker, i.own = client, client
-	}
 	return i, nil
 }
 
-// Close closes the client the interceptor built for itself, waiting for the
-// LOG_ONLY checks still in flight; a client the configuration gave is its
-// owner's to close. Call it when the server has stopped.
+// Close closes the client FromEnv built for the interceptor, waiting for
+// the LOG_ONLY checks still in flight; a client the configuration gave is
+// its owner's to close. Call it when the server has stopped.
 func (i *Interceptor) Close() error {
 	if i.own == nil {
 		return nil

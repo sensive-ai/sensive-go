@@ -16,14 +16,16 @@ package sensivegcp
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
 	sensiveclient "github.com/sensive-ai/sensive-go/client"
 	accessv1 "github.com/sensive-ai/sensive-go/client/gen/sensive/access/v1"
 	"google.golang.org/grpc"
@@ -34,17 +36,14 @@ import (
 const audience = "https://dac.example.com"
 
 // jwtFor is the identity token the stand-in gives for an audience: the same
-// for every call, expiring in 2100, signed with a key nothing checks.
-func jwtFor(t *testing.T, audience string) string {
-	t.Helper()
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"aud": audience,
-		"exp": 4102444800,
-	}).SignedString([]byte("a key nothing checks"))
-	if err != nil {
-		t.Fatal(err)
+// for every call, expiring in 2100, whose signature nothing here checks.
+func jwtFor(audience string) string {
+	part := func(v any) string {
+		data, _ := json.Marshal(v)
+		return base64.RawURLEncoding.EncodeToString(data)
 	}
-	return token
+	return part(map[string]string{"alg": "RS256"}) + "." +
+		part(map[string]any{"aud": audience, "exp": 4102444800}) + ".c2lnbmF0dXJl"
 }
 
 // metadataServer stands in for the GCP metadata server's identity
@@ -64,21 +63,17 @@ func metadataServer(t *testing.T, status int) *atomic.Int32 {
 			http.Error(w, "the service account is not allowed", status)
 			return
 		}
-		_, _ = w.Write([]byte(jwtFor(t, r.URL.Query().Get("audience"))))
+		_, _ = w.Write([]byte(jwtFor(r.URL.Query().Get("audience"))))
 	}))
 	t.Cleanup(server.Close)
 	t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(server.URL, "http://"))
 	return &asked
 }
 
-func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
+func TestATokenIsAskedForTheCheckersOrigin(t *testing.T) {
 	asked := metadataServer(t, http.StatusOK)
-	source := newToken(audience)
-
-	for range 3 {
-		if token, err := source.Token(context.Background()); err != nil || token != jwtFor(t, audience) {
-			t.Fatalf("Token = %q, %v; want the metadata server's token for %s", token, err, audience)
-		}
+	if token, err := fetch(context.Background(), audience); err != nil || token != jwtFor(audience) {
+		t.Fatalf("fetch = %q, %v; want the metadata server's token for %s", token, err, audience)
 	}
 	if n := asked.Load(); n != 1 {
 		t.Errorf("the metadata server was asked %d times, want once", n)
@@ -87,9 +82,68 @@ func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
 
 func TestARefusalSaysTheMetadataServerRefused(t *testing.T) {
 	metadataServer(t, http.StatusForbidden)
-	_, err := newToken(audience).Token(context.Background())
+	_, err := fetch(context.Background(), audience)
 	if err == nil || !strings.Contains(err.Error(), "the GCP metadata server") {
 		t.Fatalf("err = %v, want one naming the metadata server", err)
+	}
+}
+
+// caseHost is the host an environment case describes: its variables, and
+// its files and no other.
+type caseHost struct {
+	env, files map[string]string
+}
+
+func (h caseHost) Getenv(name string) string { return strings.TrimSpace(h.env[name]) }
+
+func (h caseHost) ReadFile(path string) (string, bool) {
+	text, ok := h.files[path]
+	return text, ok
+}
+
+func TestDetectionFollowsTheContract(t *testing.T) {
+	data, err := os.ReadFile("testdata/environment.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Environment []struct {
+			Name     string            `json:"name"`
+			Env      map[string]string `json:"env"`
+			Files    map[string]string `json:"files"`
+			Carries  []string          `json:"carries"`
+			Settings *struct {
+				TokenSource *struct {
+					Kind   string `json:"kind"`
+					Reason string `json:"reason"`
+				} `json:"token_source"`
+			} `json:"settings"`
+		} `json:"environment"`
+	}
+	if err := json.Unmarshal(data, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	for _, tc := range corpus.Environment {
+		// The cases where detection asks this platform alone.
+		if tc.Settings == nil || tc.Settings.TokenSource == nil || strings.TrimSpace(tc.Env["SENSIVE_SERVICE_IDENTITY_SOURCE"]) != "" ||
+			len(tc.Carries) != 1 || tc.Carries[0] != "gcp" {
+			continue
+		}
+		if _, ok := tc.Files["/var/run/secrets/sensive.ai/serviceaccount/token"]; ok {
+			continue
+		}
+		ran++
+		t.Run(tc.Name, func(t *testing.T) {
+			source := tc.Settings.TokenSource
+			want := source.Kind == "gcp" || source.Reason == "http"
+			if got := detect(caseHost{env: tc.Env, files: tc.Files}); (got != "") != want {
+				t.Errorf("detect = %q, want detected: %v", got, want)
+			}
+		})
+	}
+	if ran == 0 {
+		t.Fatal("no case asks the gcp platform alone")
 	}
 }
 
@@ -106,7 +160,7 @@ func (c *checker) CheckAccess(ctx context.Context, _ *accessv1.AccessCheckReques
 	return &accessv1.AccessCheckResponse{Result: accessv1.AccessDecision_ALLOW.Enum(), DecisionToken: proto.String("t")}, nil
 }
 
-func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
+func TestTheIdentityGivesTheClientsChecksTheMetadataServersToken(t *testing.T) {
 	metadataServer(t, http.StatusOK)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -118,11 +172,14 @@ func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 	origin := "http://" + lis.Addr().String()
+	// On Cloud Run, the client detects GCP.
 	t.Setenv("SENSIVE_DAC_URL", origin+"/api/dac")
 	t.Setenv("SENSIVE_MODE", "ENFORCED")
-	t.Setenv("SENSIVE_SERVICE_IDENTITY_SOURCE", "gcp")
+	t.Setenv("SENSIVE_SERVICE_IDENTITY_SOURCE", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("K_SERVICE", "billing-api")
 
-	client, err := sensiveclient.FromEnv()
+	client, err := sensiveclient.FromEnv(Identity())
 	if err != nil {
 		t.Fatalf("FromEnv: %v", err)
 	}
@@ -130,7 +187,7 @@ func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
 	if result := client.CheckAccess(context.Background(), &accessv1.AccessCheckRequest{}); !result.Allowed() {
 		t.Fatalf("result = %+v", result)
 	}
-	if got := <-c.carried; len(got) != 1 || got[0] != "Bearer "+jwtFor(t, origin) {
+	if got := <-c.carried; len(got) != 1 || got[0] != "Bearer "+jwtFor(origin) {
 		t.Errorf("the check carried %q, want the metadata server's token for %s", got, origin)
 	}
 }

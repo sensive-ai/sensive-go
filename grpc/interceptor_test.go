@@ -523,6 +523,9 @@ func TestNewRequiresAResolver(t *testing.T) {
 	if _, err := New(Config{Checker: &fakeChecker{}}); err == nil {
 		t.Error("New accepted a configuration with no principal resolver")
 	}
+	if _, err := New(Config{PrincipalResolver: workforce}); err == nil {
+		t.Error("New accepted a configuration with no checker")
+	}
 	if _, err := New(Config{PrincipalResolver: workforce, Checker: &fakeChecker{}},
 		Owner(conformancev1.Ledger_ListTransactions_FullMethodName, ownerFromAccount),
 		Owner(conformancev1.Ledger_ListTransactions_FullMethodName, ownerFromAccount)); err == nil {
@@ -537,7 +540,7 @@ func TestNewRequiresAResolver(t *testing.T) {
 func TestFromEnv(t *testing.T) {
 	t.Setenv("SENSIVE_DAC_URL", "https://dac.example.com/api/dac")
 	t.Setenv("SENSIVE_MODE", "")
-	gate, err := FromEnv(workforce, OwnerLookup(lookupByAccount))
+	gate, err := FromEnv(sensiveclient.NoIdentity(), workforce, OwnerLookup(lookupByAccount))
 	if err != nil {
 		t.Fatalf("FromEnv: %v", err)
 	}
@@ -548,14 +551,14 @@ func TestFromEnv(t *testing.T) {
 	// The client reads the environment, and its refusal names the variable.
 	t.Setenv("SENSIVE_MODE", "OFF")
 	var refused *sensiveclient.ConfigError
-	if _, err := FromEnv(workforce); !errors.As(err, &refused) || refused.Variable != "SENSIVE_MODE" {
+	if _, err := FromEnv(sensiveclient.NoIdentity(), workforce); !errors.As(err, &refused) || refused.Variable != "SENSIVE_MODE" {
 		t.Errorf("err = %v, want the client's refusal of SENSIVE_MODE", err)
 	}
 
 	// DISABLED reads nothing else.
 	t.Setenv("SENSIVE_MODE", "DISABLED")
 	t.Setenv("SENSIVE_DAC_URL", "")
-	if _, err := FromEnv(workforce); err != nil {
+	if _, err := FromEnv(sensiveclient.NoIdentity(), workforce); err != nil {
 		t.Errorf("DISABLED without the checker's settings: %v", err)
 	}
 }
@@ -703,7 +706,7 @@ func TestCloseClosesOnlyAClientTheInterceptorBuilt(t *testing.T) {
 	}
 
 	t.Setenv("SENSIVE_MODE", "DISABLED")
-	built, err := New(Config{PrincipalResolver: workforce})
+	built, err := FromEnv(sensiveclient.NoIdentity(), workforce)
 	if err != nil {
 		t.Fatal(err)
 	}

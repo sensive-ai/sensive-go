@@ -43,10 +43,15 @@ const audience = "https://dac.example.com"
 // is a placeholder: what a platform signs with is the checker's to verify.
 func jwtSigned(t *testing.T, alg string, claims map[string]any) string {
 	t.Helper()
+	return jws(alg, claims)
+}
+
+// jws is jwtSigned's token, for code with no test to fail.
+func jws(alg string, claims map[string]any) string {
 	part := func(v any) string {
 		data, err := json.Marshal(v)
 		if err != nil {
-			t.Fatal(err)
+			panic(err)
 		}
 		return base64.RawURLEncoding.EncodeToString(data)
 	}
@@ -205,8 +210,8 @@ const checkTimeout = 2 * time.Second
 
 // provider is the provider of a source's tokens, detected for the reason
 // given, or named where it is "".
-func provider(s TokenSource, detected string) *tokenProvider {
-	return &tokenProvider{audience: audience, source: s, name: "aws", detected: detected, timeout: checkTimeout}
+func provider(src *source, detected string) *tokenProvider {
+	return &tokenProvider{audience: audience, fetch: src.Token, name: "aws", detected: detected, timeout: checkTimeout}
 }
 
 const onLambda = "AWS_LAMBDA_FUNCTION_NAME is set"
@@ -371,87 +376,175 @@ func TestANamedSourceWithNoTokenFailsTheCheck(t *testing.T) {
 	}
 }
 
-// registered makes a platform's companion registered for one test.
-func registered(t *testing.T, platform string, newSource func(string) TokenSource) {
+// tokenFor is a token for the audience that expires after life.
+func tokenFor(t *testing.T, life time.Duration) string {
 	t.Helper()
-	RegisterTokenSource(platform, newSource)
-	t.Cleanup(func() {
-		companions.Lock()
-		delete(companions.sources, platform)
-		companions.Unlock()
+	return jwtSigned(t, "ES384", map[string]any{"aud": audience, "exp": time.Now().Add(life).Unix()})
+}
+
+// platformProvider is the provider of a platform's tokens, named, which
+// holds them until they near their expiry.
+func platformProvider(src *source) *tokenProvider {
+	p := provider(src, "")
+	p.holds = true
+	return p
+}
+
+func TestAPlatformsTokenIsHeldAndFetchedAgainInTheBackgroundBeforeItExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := answeringWith(func(context.Context) (string, error) { return tokenFor(t, 5*time.Minute), nil })
+		p := platformProvider(src)
+		first, _ := p.bearer(context.Background())
+		for range 3 {
+			if got, err := p.bearer(context.Background()); got != first || err != nil {
+				t.Fatalf("bearer = %q, %v; want the token held", got, err)
+			}
+		}
+		if n := src.asked.Load(); n != 1 {
+			t.Fatalf("the platform was asked %d times, want once", n)
+		}
+
+		// Within 30 seconds of its expiry, the held token still serves while
+		// the next is fetched in the background.
+		time.Sleep(5*time.Minute - refetchBeforeExpiry + time.Second)
+		if got, _ := p.bearer(context.Background()); got != first {
+			t.Fatalf("bearer = %q; want the held token while the next is fetched", got)
+		}
+		synctest.Wait()
+		if got, _ := p.bearer(context.Background()); got == first || src.asked.Load() != 2 {
+			t.Fatalf("bearer = %q after %d asks; want the next token, from a second ask", got, src.asked.Load())
+		}
 	})
 }
 
-func TestOnlyAPlatformsCompanionRegistersOnce(t *testing.T) {
-	panics := func(f func()) (panicked bool) {
-		defer func() { panicked = recover() != nil }()
-		f()
-		return false
-	}
-	newSource := func(string) TokenSource { return answeringWith(nil) }
-	if !panics(func() { RegisterTokenSource("azure", newSource) }) {
-		t.Error("a platform with no source registered")
-	}
-	registered(t, "gcp", newSource)
-	if !panics(func() { RegisterTokenSource("gcp", newSource) }) {
-		t.Error("a platform registered twice")
-	}
-	if got := carriedPlatforms(); len(got) != 1 || got[0] != "gcp" {
-		t.Errorf("carriedPlatforms = %v, want [gcp]", got)
+func TestARefusalIsHeldForASecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := answeringWith(refusing)
+		p := platformProvider(src)
+		for range 3 {
+			if _, err := p.bearer(context.Background()); err == nil {
+				t.Fatal("want the refusal")
+			}
+		}
+		if n := src.asked.Load(); n != 1 {
+			t.Fatalf("the platform was asked %d times within the hold, want once", n)
+		}
+		time.Sleep(holdRefusal)
+		p.bearer(context.Background())
+		if n := src.asked.Load(); n != 2 {
+			t.Errorf("the platform was asked %d times once the hold had passed, want twice", n)
+		}
+	})
+}
+
+func TestARefusedRefetchLeavesTheHeldTokenServing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := answeringWith(func(context.Context) (string, error) { return tokenFor(t, 5*time.Minute), nil })
+		p := platformProvider(src)
+		held, _ := p.bearer(context.Background())
+
+		src.answer.Store(refusing)
+		time.Sleep(5*time.Minute - refetchBeforeExpiry + time.Second)
+		p.bearer(context.Background())
+		synctest.Wait()
+		for range 3 {
+			if got, err := p.bearer(context.Background()); got != held || err != nil {
+				t.Fatalf("bearer = %q, %v; want the held token, still valid", got, err)
+			}
+		}
+		if n := src.asked.Load(); n != 2 {
+			t.Errorf("the platform was asked %d times, want the refusal held", n)
+		}
+	})
+}
+
+// stubPlatform is a platform named name, detected where variable is set,
+// whose token the stub gives for the audience it is asked for.
+func stubPlatform(name, variable string) Platform {
+	return Platform{
+		Name: name,
+		Detect: func(h Host) string {
+			if h.Getenv(variable) != "" {
+				return variable + " is set"
+			}
+			return ""
+		},
+		Fetch: func(_ context.Context, audience string) (string, error) {
+			return jws("ES384", map[string]any{"aud": audience}), nil
+		},
 	}
 }
 
-// awsSettings are the settings of an environment that names aws.
-func awsSettings(t *testing.T) settings {
-	t.Helper()
-	s, err := settingsFrom(lookupIn(map[string]string{
+func TestFromEnvRefusesAnIdentityItCannotUse(t *testing.T) {
+	good := stubPlatform("aws", "AWS_LAMBDA_FUNCTION_NAME")
+	for name, identity := range map[string]Identity{
+		"a name in capitals":       NewIdentity(Platform{Name: "AWS", Detect: good.Detect, Fetch: good.Fetch}),
+		"a name the variable uses": NewIdentity(Platform{Name: "none", Detect: good.Detect, Fetch: good.Fetch}),
+		"a platform given twice":   Detect(NewIdentity(good), NewIdentity(good)),
+		"no Fetch":                 NewIdentity(Platform{Name: "aws", Detect: good.Detect}),
+		"no Detect":                NewIdentity(Platform{Name: "aws", Fetch: good.Fetch}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := FromEnv(identity); err == nil {
+				t.Fatal("FromEnv accepted it")
+			}
+		})
+	}
+}
+
+func TestAPlatformTheServiceDoesNotPassCannotBeNamed(t *testing.T) {
+	_, err := settingsFrom(lookupIn(map[string]string{
 		"SENSIVE_DAC_URL":                 "https://dac.example.com",
 		"SENSIVE_SERVICE_IDENTITY_SOURCE": "aws",
-	}), nil, noFiles)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-func TestAPlatformNamedWithoutItsCompanionNamesTheModule(t *testing.T) {
-	_, err := newClient(awsSettings(t))
+	}), NewIdentity(stubPlatform("gcp", "K_SERVICE")), noFiles)
 	var refused *ConfigError
-	if !errors.As(err, &refused) || refused.Variable != "SENSIVE_SERVICE_IDENTITY_SOURCE" ||
-		!strings.Contains(err.Error(), "github.com/sensive-ai/sensive-go/aws") {
-		t.Fatalf("err = %v, want a ConfigError naming the aws module", err)
+	if !errors.As(err, &refused) || refused.Variable != "SENSIVE_SERVICE_IDENTITY_SOURCE" || !strings.Contains(err.Error(), "(gcp)") {
+		t.Fatalf("err = %v, want a ConfigError naming the platforms passed", err)
 	}
 }
 
-func TestACompanionThatMakesNoSourceIsRefused(t *testing.T) {
-	registered(t, "aws", func(string) TokenSource { return nil })
-	_, err := newClient(awsSettings(t))
-	var refused *ConfigError
-	if !errors.As(err, &refused) || refused.Variable != "SENSIVE_SERVICE_IDENTITY_SOURCE" {
-		t.Fatalf("err = %v, want a ConfigError", err)
+func TestDetectTakesThePlatformTheServiceRunsOn(t *testing.T) {
+	identity := Detect(NewIdentity(stubPlatform("aws", "AWS_LAMBDA_FUNCTION_NAME")), NewIdentity(stubPlatform("gcp", "K_SERVICE")))
+	for env, want := range map[string]string{
+		"AWS_LAMBDA_FUNCTION_NAME": "aws",
+		"K_SERVICE":                "gcp",
+		"":                         sourceNone,
+	} {
+		s, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_DAC_URL": "https://dac.example.com", env: "billing-api"}), identity, noFiles)
+		if err != nil || s.source.kind != want {
+			t.Errorf("with %s set, the source is %q, %v; want %s", env, s.source.kind, err, want)
+		}
 	}
 }
 
-func TestAPlatformsCompanionGivesTheChecksToken(t *testing.T) {
+func TestNoIdentityStillReadsATokenFile(t *testing.T) {
+	read := func(path string) (string, bool) { return "token", path == sensiveTokenFile }
+	s, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_DAC_URL": "https://dac.example.com"}), NoIdentity(), read)
+	if err != nil || s.source.kind != sourceFile || s.source.path != sensiveTokenFile {
+		t.Fatalf("source = %+v, %v; want the Sensive token file", s.source, err)
+	}
+}
+
+func TestAPlatformsTokenReachesTheChecker(t *testing.T) {
 	c := newChecker(answering(allow(), nil))
 	checkerURL := serve(t, c, nil)
 	origin := strings.TrimSuffix(checkerURL, "/api/dac")
-	var asked string
-	registered(t, "aws", func(audience string) TokenSource {
-		asked = audience
-		return answeringWith(func(context.Context) (string, error) { return jwtFor(t, audience), nil })
-	})
-	client := clientFor(t, map[string]string{"SENSIVE_DAC_URL": checkerURL, "SENSIVE_SERVICE_IDENTITY_SOURCE": "aws"})
+	s, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_DAC_URL": checkerURL, "SENSIVE_SERVICE_IDENTITY_SOURCE": "aws"}),
+		NewIdentity(stubPlatform("aws", "AWS_LAMBDA_FUNCTION_NAME")), noFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newClient(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
 
 	if result := client.CheckAccess(context.Background(), sampleRequest()); result.Source != SourceChecker {
 		t.Fatalf("result = %+v", result)
 	}
-	got := <-c.arrived
-	if asked != origin {
-		t.Errorf("the source was made for %q, want the checker's origin %q", asked, origin)
-	}
-	if want := "Bearer " + jwtFor(t, origin); len(got.authorization) != 1 || got.authorization[0] != want {
-		t.Errorf("sent authorization %q, want the companion's token", got.authorization)
+	if got, want := (<-c.arrived).authorization, "Bearer "+jwtFor(t, origin); len(got) != 1 || got[0] != want {
+		t.Errorf("sent authorization %q, want the platform's token for %s", got, origin)
 	}
 }
 
@@ -497,7 +590,7 @@ func TestFromEnvSaysWhereTheTokenComesFrom(t *testing.T) {
 		t.Skip("this host has the Sensive token file")
 	}
 
-	client, err := FromEnv()
+	client, err := FromEnv(NoIdentity())
 	if err != nil {
 		t.Fatal(err)
 	}

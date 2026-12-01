@@ -16,7 +16,8 @@ package sensiveclient
 
 import (
 	"context"
-	"errors"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -29,7 +30,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -42,79 +42,36 @@ const maxTokenBytes = 16 * 1024
 // is read again. A platform replaces its token long before it expires.
 const fileRecheck = time.Second
 
+// refetchBeforeExpiry is how long before a platform's token expires the
+// next is fetched, in the background while the held one still serves: half
+// the life of the shortest token a platform signs, a minute.
+const refetchBeforeExpiry = 30 * time.Second
+
+// holdRefusal is how long a source's refusal is held: every check in that
+// time gets it, and none asks the source again. A platform's requests can
+// count against a quota its other workloads share, so a fleet the platform
+// refuses must not ask again with every check.
+const holdRefusal = time.Second
+
 // retryDetected is how often a detected source that got no token is asked
 // again, in the background.
 const retryDetected = time.Second
 
-// TokenSource is a platform's source of the token a check carries, which a
-// companion module provides: github.com/sensive-ai/sensive-go/aws for AWS,
-// github.com/sensive-ai/sensive-go/gcp for GCP. It fetches the token with
-// the platform's own SDK, holds it, and fetches the next before it expires.
-type TokenSource interface {
-	// Token is a token minted for the checker's origin, the audience the
-	// source was made for. Its error never carries a token.
-	Token(ctx context.Context) (string, error)
-}
-
-// companions are the platform token sources registered: a companion module
-// imported.
-var companions = struct {
-	sync.Mutex
-	sources map[string]func(audience string) TokenSource
-}{sources: map[string]func(string) TokenSource{}}
-
-// RegisterTokenSource makes a platform's token source one
-// SENSIVE_SERVICE_IDENTITY_SOURCE can name, and one the client detects
-// where it is unset. platform is "aws" or "gcp", and newSource makes the
-// source for a checker's origin. A companion module calls it from its init
-// function, so a service only imports the module, once:
-//
-//	import _ "github.com/sensive-ai/sensive-go/aws"
-//
-// Registering a source does not choose it; the environment does. It panics
-// for any other platform, or for one registered twice.
-func RegisterTokenSource(platform string, newSource func(audience string) TokenSource) {
-	if platform != sourceAWS && platform != sourceGCP {
-		panic(fmt.Sprintf("sensive: no platform token source is named %q", platform))
-	}
-	if newSource == nil {
-		panic("sensive: RegisterTokenSource of a nil source")
-	}
-	companions.Lock()
-	defer companions.Unlock()
-	if _, ok := companions.sources[platform]; ok {
-		panic(fmt.Sprintf("sensive: the %s token source is registered twice", platform))
-	}
-	companions.sources[platform] = newSource
-}
-
-// carriedPlatforms are the platforms a companion module is imported for.
-func carriedPlatforms() []string {
-	companions.Lock()
-	defer companions.Unlock()
-	var carried []string
-	for _, platform := range platforms {
-		if _, ok := companions.sources[platform.name]; ok {
-			carried = append(carried, platform.name)
-		}
-	}
-	return carried
-}
-
-// companion is the registered maker of a platform's source.
-func companion(platform string) (func(string) TokenSource, bool) {
-	companions.Lock()
-	defer companions.Unlock()
-	newSource, ok := companions.sources[platform]
-	return newSource, ok
-}
-
-// tokenProvider is a source of the token a check carries, and the
-// checker's origin the token must be minted for.
+// tokenProvider is the source of the token a check carries, and the
+// checker's origin the token must be minted for. It runs one fetch at a
+// time, holds a platform's token until refetchBeforeExpiry of its expiry,
+// and holds a refusal for holdRefusal.
 type tokenProvider struct {
 	audience string
-	source   TokenSource
-	// name is the source as the log names it: aws, gcp, or a file's path.
+	// fetch fetches a token: a platform's Fetch for the audience, or the
+	// file's read.
+	fetch func(ctx context.Context) (string, error)
+	// holds says whether the provider holds the tokens fetch gives until
+	// they near their expiry: a platform's, which it fetches over the
+	// network; a file, which fileToken reads again each second, is read.
+	holds bool
+	// name is the source as the log names it: the platform's name, or a
+	// file's path.
 	name string
 	// detected says why the source was detected, for one detected where
 	// SENSIVE_SERVICE_IDENTITY_SOURCE is unset; "" for one it names.
@@ -124,7 +81,11 @@ type tokenProvider struct {
 
 	fetches singleflight.Group
 
-	mu sync.Mutex
+	mu        sync.Mutex
+	token     string    // the token held, "" for none
+	expires   time.Time // when it expires
+	refused   error     // the last refusal
+	refusedAt time.Time // when it came
 	// failing is zero while a detected source gives tokens; otherwise it is
 	// when the source last failed or was last asked again.
 	failing time.Time
@@ -133,30 +94,18 @@ type tokenProvider struct {
 	retries sync.WaitGroup
 }
 
-// newTokenProvider is the provider for a source, which is not none. A
-// platform's source comes from its module, which a service that runs
-// elsewhere leaves out: without it, the source is a ConfigError naming the
-// module.
-func newTokenProvider(s identitySource, timeout time.Duration) (*tokenProvider, error) {
+// newTokenProvider is the provider for a source, which is not none.
+func newTokenProvider(s identitySource, timeout time.Duration) *tokenProvider {
 	p := &tokenProvider{audience: s.audience, detected: s.detected, timeout: timeout}
-	switch s.kind {
-	case sourceFile:
-		p.name, p.source = s.path, &fileToken{path: s.path}
-	case sourceAWS, sourceGCP:
-		newSource, ok := companion(s.kind)
-		if !ok {
-			return nil, &ConfigError{
-				Variable: envIdentitySource,
-				Problem: fmt.Sprintf("is %q: add github.com/sensive-ai/sensive-go/%s and import it once, which fetches %s tokens",
-					s.kind, s.kind, strings.ToUpper(s.kind)),
-			}
-		}
-		p.name, p.source = s.kind, newSource(s.audience)
-		if p.source == nil {
-			return nil, &ConfigError{Variable: envIdentitySource, Problem: fmt.Sprintf("is %q: its module made no source", s.kind)}
-		}
+	if s.kind == sourceFile {
+		file := &fileToken{path: s.path}
+		p.name, p.fetch = s.path, file.Token
+		return p
 	}
-	return p, nil
+	fetch := s.platform.Fetch
+	p.name, p.holds = s.kind, true
+	p.fetch = func(ctx context.Context) (string, error) { return fetch(ctx, s.audience) }
+	return p
 }
 
 // bearer is the authorization metadata a check carries, "" for none. A
@@ -229,25 +178,73 @@ func (p *tokenProvider) record(err error) {
 
 // authorization is the authorization metadata a check carries: the token,
 // once it is known to be one minted for the checker. Its error never
-// carries the token. One fetch runs at a time, on a context of its own the
-// timeout bounds, so a check that stops waiting leaves it to finish for the
-// next; and a check waits no longer than its own context allows, whatever
-// the source does with the context it is given.
+// carries the token.
 func (p *tokenProvider) authorization(ctx context.Context) (string, error) {
-	fetched := p.fetches.DoChan("", func() (any, error) {
-		fetch, cancel := context.WithTimeout(context.Background(), p.timeout)
-		defer cancel()
-		return p.source.Token(fetch)
-	})
+	token, err := p.current(ctx)
+	if err != nil {
+		return "", err
+	}
+	return bearerFor(token, p.audience)
+}
+
+// current is the token: the one held while it has refetchBeforeExpiry
+// left, or the held one while a fetch replaces it in the background, or
+// the refusal held; otherwise a fetch's. A check waits for a fetch no
+// longer than its own context allows, whatever the source does with the
+// context it is given.
+func (p *tokenProvider) current(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	held, expires, refused, refusedAt := p.token, p.expires, p.refused, p.refusedAt
+	p.mu.Unlock()
+	now := time.Now()
+	valid := held != "" && now.Before(expires)
+	if valid && now.Before(expires.Add(-refetchBeforeExpiry)) {
+		return held, nil
+	}
+	if refused != nil && now.Sub(refusedAt) < holdRefusal {
+		if valid {
+			return held, nil
+		}
+		return "", refused
+	}
+	fetched := p.fetches.DoChan("", p.fetchOnce)
+	if valid {
+		return held, nil
+	}
 	select {
 	case got := <-fetched:
 		if got.Err != nil {
 			return "", got.Err
 		}
-		return bearerFor(got.Val.(string), p.audience)
+		return got.Val.(string), nil
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+// fetchOnce is one fetch, on a context of its own the timeout bounds, so a
+// check that stops waiting leaves it to finish for the next. It records
+// the token, held until its expiry, or the refusal.
+func (p *tokenProvider) fetchOnce() (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+	defer cancel()
+	token, err := p.fetch(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		p.refused, p.refusedAt = err, time.Now()
+		return "", err
+	}
+	p.refused = nil
+	if p.holds {
+		// A token that names no expiry, or is no JWT, is held for no time;
+		// the check refuses the latter.
+		p.token, p.expires = token, time.Now()
+		if c, err := claimsOf(token); err == nil && c.Exp > 0 {
+			p.expires = time.Unix(int64(c.Exp), 0)
+		}
+	}
+	return token, nil
 }
 
 // wait stops new retries and waits for those still in the background.
@@ -268,26 +265,53 @@ var errNotAJWT = fmt.Errorf("the token is not a JWT of at most %d bytes", maxTok
 // token: a token sent where it was not minted for is a credential given
 // away, such as the Kubernetes API token a misnamed file holds.
 func bearerFor(token, audience string) (string, error) {
-	if len(token) > maxTokenBytes || !isCompactJWS(token) {
-		return "", errNotAJWT
+	c, err := claimsOf(token)
+	if err != nil {
+		return "", err
 	}
-	// Read without verifying it: the checker verifies, so an algorithm the
-	// parser does not know is no reason to refuse it. The parser's error,
-	// which may quote the token, is dropped.
-	claims := jwt.MapClaims{}
-	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil && !errors.Is(err, jwt.ErrTokenUnverifiable) {
-		return "", errNotAJWT
-	}
-	if aud, err := claims.GetAudience(); err != nil || !slices.Contains(aud, audience) {
+	if !slices.Contains(c.Aud, audience) {
 		return "", fmt.Errorf("the token is not for the checker: its audience is not %s", audience)
 	}
 	return "Bearer " + token, nil
 }
 
+// claims are what the client reads of a token, without verifying it: the
+// checker verifies.
+type claims struct {
+	Aud audiences `json:"aud"`
+	Exp float64   `json:"exp"`
+}
+
+// audiences is a JWT's aud, which is one string or a list of them.
+type audiences []string
+
+func (a *audiences) UnmarshalJSON(data []byte) error {
+	var one string
+	if json.Unmarshal(data, &one) == nil {
+		*a = audiences{one}
+		return nil
+	}
+	return json.Unmarshal(data, (*[]string)(a))
+}
+
+// claimsOf is a token's claims, once it is known to be a compact JWS of at
+// most maxTokenBytes. Its error never carries the token.
+func claimsOf(token string) (claims, error) {
+	if len(token) > maxTokenBytes || !isCompactJWS(token) {
+		return claims{}, errNotAJWT
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	var c claims
+	if err != nil || json.Unmarshal(payload, &c) != nil {
+		return claims{}, errNotAJWT
+	}
+	return c, nil
+}
+
 // isCompactJWS reports whether a token is a compact JWS and nothing else:
-// three base64url parts, none of them empty. The parser reads the first
-// two, and the metadata carries the third too, so all three are checked.
-// Go's base64 decoder would not do: it skips newlines.
+// three base64url parts, none of them empty. The metadata carries all
+// three, so all three are checked. Go's base64 decoder would not do: it
+// skips newlines.
 func isCompactJWS(token string) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
