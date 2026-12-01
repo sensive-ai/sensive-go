@@ -102,7 +102,7 @@ func TestEnvironmentConformance(t *testing.T) {
 				text, ok := tc.Files[path]
 				return text, ok
 			}
-			s, err := settingsFrom(lookupIn(tc.Env), tc.Carries, read)
+			s, err := settingsFrom(lookupIn(tc.Env), caseIdentity(tc.Carries, tc.Env), read)
 			if tc.Refuses != "" {
 				refused, ok := err.(*ConfigError)
 				if !ok || refused.Variable != tc.Refuses {
@@ -137,6 +137,68 @@ func TestEnvironmentConformance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// contractPlatforms stand in for the platform modules, detected as the
+// contract says each is: by a variable the platform sets for what it runs,
+// or its machine's firmware, and on Kubernetes only by an identity of the
+// pod's own.
+var contractPlatforms = map[string]Platform{
+	"aws": {
+		Name: "aws",
+		Detect: func(h Host) string {
+			if h.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+				for _, name := range []string{"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI"} {
+					if h.Getenv(name) != "" {
+						return "the pod's own: " + name + " is set"
+					}
+				}
+				return ""
+			}
+			return detectedBy(h, "/sys/class/dmi/id/sys_vendor", "Amazon EC2",
+				"AWS_LAMBDA_FUNCTION_NAME", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE")
+		},
+		Fetch: func(context.Context, string) (string, error) { return "", errors.New("not fetched here") },
+	},
+	"gcp": {
+		Name: "gcp",
+		Detect: func(h Host) string {
+			if h.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+				return ""
+			}
+			return detectedBy(h, "/sys/class/dmi/id/product_name", "Google Compute Engine", "K_SERVICE", "CLOUD_RUN_JOB", "GAE_SERVICE")
+		},
+		Fetch: func(context.Context, string) (string, error) { return "", errors.New("not fetched here") },
+	},
+}
+
+// detectedBy says why the service runs on a platform that sets one of the
+// variables, or whose firmware file names it.
+func detectedBy(h Host, firmware, firmwareName string, variables ...string) string {
+	for _, name := range variables {
+		if h.Getenv(name) != "" {
+			return name + " is set"
+		}
+	}
+	if text, ok := h.ReadFile(firmware); ok && strings.TrimSpace(text) == firmwareName {
+		return firmware + " names " + firmwareName
+	}
+	return ""
+}
+
+// caseIdentity is the identity a case's service passes to FromEnv: the
+// platforms it carries, and the platform its environment names, since in Go
+// naming one the service does not pass is refused before the settings the
+// case lists.
+func caseIdentity(carries []string, env map[string]string) Identity {
+	var identities []Identity
+	for _, name := range carries {
+		identities = append(identities, NewIdentity(contractPlatforms[name]))
+	}
+	if named, ok := contractPlatforms[strings.TrimSpace(env["SENSIVE_SERVICE_IDENTITY_SOURCE"])]; ok && !slices.Contains(carries, named.Name) {
+		identities = append(identities, NewIdentity(named))
+	}
+	return Detect(identities...)
 }
 
 // tokens are the corpus's token placeholders, for a checker's origin:

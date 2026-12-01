@@ -52,9 +52,9 @@ jobs:
               rm -rf gen internal/conformancepb &&
               buf generate proto --path proto/sensive/v1 &&
               buf generate testdata/conformance/fixtures.binpb --template buf.gen.conformance.yaml --path conformance
-          # The platform token sources generate nothing.
-          - module: aws
-          - module: gcp
+          # The identity plugins generate nothing.
+          - module: identity/aws
+          - module: identity/gcp
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -88,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [client, grpc, aws, gcp]
+        module: [client, grpc, identity/aws, identity/gcp]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [client, grpc, aws, gcp]
+        module: [client, grpc, identity/aws, identity/gcp]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:

@@ -25,69 +25,86 @@ The client reads its settings from the environment, and only from it:
 | `SENSIVE_ENVIRONMENT` | `PRODUCTION_DATA` or `TEST_DATA`: whether this deployment serves real data | `PRODUCTION_DATA` |
 | `SENSIVE_TIMEOUT_MS` | How long one check may take, in milliseconds | `5000` |
 | `SENSIVE_MODE` | `ENFORCED`, `LOG_ONLY` or `DISABLED` | `ENFORCED` |
-| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `file:<path>`, `aws`, `gcp` or `none` | Detected ([below](#your-services-identity)) |
+| `SENSIVE_SERVICE_IDENTITY_SOURCE` | Where the service's identity comes from: `file:<path>`, `none`, or one of the platforms the service passes to `FromEnv`, such as `aws` | Detected ([below](#your-services-identity)) |
 
 Values are trimmed, an empty value counts as unset, and a value from a
 list is spelled exactly as shown. In `DISABLED` mode no other variable is
 read.
 
 ```go
-client, err := sensiveclient.FromEnv()
+client, err := sensiveclient.FromEnv(sensiveaws.Identity())
 if err != nil {
     log.Fatal(err) // a *sensiveclient.ConfigError naming the variable
 }
 defer client.Close()
 ```
 
-`FromEnv` logs once what it read, and where its token comes from, never a
-token. It takes gRPC dial options for the connection only, such as a
-private certificate authority, interceptors or keepalive; they never
-change where the client connects. Build one client at startup and share
-it: it is safe for concurrent use. `Close` waits for the `LOG_ONLY` checks
-still in flight and closes the connection.
+`FromEnv` takes the service's identity first
+([below](#your-services-identity)), and logs once what it read, and where
+its token comes from, never a token. After the identity it takes gRPC dial
+options for the connection only, such as a private certificate authority,
+interceptors or keepalive; they never change where the client connects.
+Build one client at startup and share it: it is safe for concurrent use.
+`Close` waits for the `LOG_ONLY` checks still in flight and closes the
+connection.
 
 ## Your service's identity
 
 Every check carries a token your service's own platform signs for it, as
 `authorization` metadata, so your Sensive deployment knows which service is
 asking. Sensive issues nothing: there is no API key to store or rotate.
+
+The identity `FromEnv` takes says which platforms the token may come from,
+so a service that has not chosen does not build:
+
+| Identity | Checks carry |
+|---|---|
+| `sensiveaws.Identity()` or `sensivegcp.Identity()` | A token that platform signs, where the service runs on it |
+| `sensiveclient.Detect(sensiveaws.Identity(), sensivegcp.Identity())` | A token from whichever of them the service runs on, for a service built once and run on several |
+| `sensiveclient.NoIdentity()` | Only a token a file holds, for a pod that mounts one or a service with no platform identity |
+
+A platform's identity is a module of its own, so a service brings in the
+SDK of each platform it passes and no other:
+[`github.com/sensive-ai/sensive-go/identity/aws`](../identity/aws/README.md)
+(`sensiveaws`) and
+[`github.com/sensive-ai/sensive-go/identity/gcp`](../identity/gcp/README.md)
+(`sensivegcp`).
+
 With `SENSIVE_SERVICE_IDENTITY_SOURCE` unset, the client uses the first of
 these that holds, reading only the environment and the host's files, never
 the network:
 
-1. **A token file at `/var/run/secrets/sensive.ai/serviceaccount/token`.**
-   A Kubernetes pod mounts one as a projected service-account token, and
-   SPIRE's spiffe-helper can write a JWT-SVID there.
+1. **A token file at `/var/run/secrets/sensive.ai/serviceaccount/token`,**
+   whatever identity the service passes. A Kubernetes pod mounts one as a
+   projected service-account token, and SPIRE's spiffe-helper can write a
+   JWT-SVID there.
 2. **On Kubernetes without that file, the pod's own AWS identity** (IRSA or
-   EKS Pod Identity) when the service imports the AWS module; otherwise no
-   token, since a platform's credentials in a pod may be its node's, which
-   every pod on the node shares.
-3. **Of the platforms whose module the service imports, the one it runs
-   on.** `aws` is recognised by the variables AWS sets for Lambda, ECS and a
-   web identity, or an EC2 machine's firmware; `gcp` by the variables Google
-   sets for Cloud Run, Cloud Run jobs and App Engine, or a Compute Engine
-   machine's firmware. On none of them, no token; on more than one, no
-   token either, and the client warns that you name it.
+   EKS Pod Identity) when the service passes `aws`; otherwise no token,
+   since a platform's credentials in a pod may be its node's, which every
+   pod on the node shares.
+3. **Of the platforms the service passes, the one it runs on.** `aws` is
+   recognised by the variables AWS sets for Lambda, ECS and a web identity,
+   or an EC2 machine's firmware; `gcp` by the variables Google sets for
+   Cloud Run, Cloud Run jobs and App Engine, or a Compute Engine machine's
+   firmware. On none of them, no token; on more than one, no token either,
+   and the client warns that you name it.
 
 Set `SENSIVE_SERVICE_IDENTITY_SOURCE` only to choose otherwise:
 
 | Value | The token |
 |---|---|
 | `file:<path>` | Read from that file, which your platform keeps fresh; read again at most once a second |
-| `aws` | From AWS STS, for the role the service runs as; needs [`github.com/sensive-ai/sensive-go/aws`](../aws/README.md) |
-| `gcp` | From the GCP metadata server, for the service's service account; needs [`github.com/sensive-ai/sensive-go/gcp`](../gcp/README.md). Name it on GKE with Workload Identity, which is never chosen on its own |
+| A platform the service passes, such as `aws` or `gcp` | From that platform. Name `gcp` on GKE with Workload Identity, which is never chosen on its own |
 | `none` | No token: checks carry no credential, which a deployment admits only while it accepts checks without one |
 
-A platform's module is added like any other, and imported once, for its
-effect, where the service starts:
+The variable chooses among the platforms in the code and never adds one:
+naming a platform the service does not pass fails `FromEnv`, listing the
+platforms it does.
 
-```go
-import _ "github.com/sensive-ai/sensive-go/aws" // the aws token source
-```
-
-It fetches the token with the platform's own SDK, which finds the service's
-credentials, holds the token and fetches the next before it expires. Naming
-`aws` or `gcp` without its module fails `FromEnv`, naming the module to add.
+The client holds a platform's token until 30 seconds before it expires,
+by its `exp`, and fetches the next in the background while the held one
+still serves. A platform's refusal is held for a second, so a fleet the
+platform refuses does not ask it again with every check.
 
 Whatever its source, the token's audience is your checker's origin, the
 scheme, host and port of `SENSIVE_DAC_URL`, and the client sends no token
@@ -103,19 +120,20 @@ context's outgoing metadata is not sent to the checker.
 
 Getting a token counts toward the check's timeout: a check waits for it no
 longer than its own timeout, whatever the source is doing, while one fetch
-at a time runs on for the checks after it. A source the client chose
-itself never fails a check: when it cannot give a token, the check goes
-without one, and the client warns, naming the source but not its error. A
-check waits for the token at most half its timeout, the source is asked
-again in the background at most once a second, and the client logs when
-checks carry a token again. A source you name fails the check instead,
+at a time runs on for the checks after it. A source the client detected
+never fails a check, even where the service passes one platform: when it
+cannot give a token, the check goes without one, and the client warns,
+naming the source but not its error. A check waits for the token at most
+half its timeout, the source is asked again in the background at most
+once a second, and the client logs when checks carry a token again. A
+source `SENSIVE_SERVICE_IDENTITY_SOURCE` names fails the check instead,
 with the reason, which is how to find out why a token is missing.
 
 Your deployment admits the service once you add it as a service account,
 by the token's issuer and the service's exact subject. For AWS and GCP,
-the [`aws`](../aws/README.md#register-the-service-account) and
-[`gcp`](../gcp/README.md#register-the-service-account) modules' READMEs say
-which; for the others:
+the [`aws`](../identity/aws/README.md#register-the-service-account) and
+[`gcp`](../identity/gcp/README.md#register-the-service-account) modules'
+READMEs say which; for the others:
 
 | Source | Issuer | Subject |
 |---|---|---|
@@ -140,6 +158,33 @@ spec:
               path: token
               audience: https://dac.<deployment-domain>
               expirationSeconds: 3600
+```
+
+### A platform of your own
+
+A platform the SDK has no module for is a `sensiveclient.Platform`: its
+name, how to tell the service runs there, and how to fetch a token. The
+client does the rest, holding, checking and refreshing the token as it
+does any platform's.
+
+```go
+identity := sensiveclient.NewIdentity(sensiveclient.Platform{
+    // How SENSIVE_SERVICE_IDENTITY_SOURCE and the log name it.
+    Name: "acme-cloud",
+    // Why the service runs there, or "", from the host's variables and
+    // files alone. On Kubernetes, "" unless the pod has an identity of its
+    // own, never the node's.
+    Detect: func(h sensiveclient.Host) string {
+        if h.Getenv("ACME_FUNCTION_NAME") != "" {
+            return "ACME_FUNCTION_NAME is set"
+        }
+        return ""
+    },
+    // A JWT the platform signs for the service, for the audience.
+    Fetch: func(ctx context.Context, audience string) (string, error) {
+        return acmeIdentityToken(ctx, audience)
+    },
+})
 ```
 
 ## Checking access
@@ -236,10 +281,11 @@ checker. Code that takes a `sensiveclient.AccessChecker`, the two methods
 taxonomy it uses. `gen/` holds the Go
 bindings, generated from `proto/`; `buf generate proto` with the module's
 `buf.gen.yaml` reproduces it. The module depends on grpc-go and protobuf,
-golang-jwt to read a token's audience, and `golang.org/x/sync` to share one
-fetch of a token among the checks waiting on it, and nothing else; a
-platform's token source is in its own module. Its own tests, run with `go test ./...`, read
-the cases in `testdata/`.
+and `golang.org/x/sync` to share one fetch of a token among the checks
+waiting on it, and nothing else; a platform's identity is in its own
+module, under `identity/`. It reads a token's audience and expiry with the
+standard library, and never its signature, which the checker verifies. Its
+own tests, run with `go test ./...`, read the cases in `testdata/`.
 
 ## License
 

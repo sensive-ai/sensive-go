@@ -73,11 +73,9 @@ type settings struct {
 	source      identitySource
 }
 
-// The kinds of identity source: a file, a platform's, or none.
+// The identity sources that are not a platform: a file, or none.
 const (
 	sourceFile = "file"
-	sourceAWS  = "aws"
-	sourceGCP  = "gcp"
 	sourceNone = "none"
 )
 
@@ -88,13 +86,13 @@ const (
 	// noTokenSet: SENSIVE_SERVICE_IDENTITY_SOURCE is none.
 	noTokenSet noToken = "set"
 	// noTokenUndetected: it is unset, with no Sensive token file, and the
-	// service runs on none of the platforms the client carries a source for.
+	// service runs on none of the platforms it passes to FromEnv.
 	noTokenUndetected noToken = "undetected"
 	// noTokenKubernetes: it is unset on Kubernetes, with no Sensive token
-	// file and no source of the pod's own.
+	// file and no platform identity of the pod's own.
 	noTokenKubernetes noToken = "kubernetes"
-	// noTokenAmbiguous: it is unset, and the service runs on more than one
-	// of the platforms the client carries a source for.
+	// noTokenAmbiguous: it is unset, and the service seems to run on more
+	// than one of the platforms it passes to FromEnv.
 	noTokenAmbiguous noToken = "ambiguous"
 	// noTokenHTTP: it is unset, a source was detected, and the checker is
 	// plain http to a host that is not a loopback address.
@@ -105,8 +103,10 @@ const (
 // SENSIVE_SERVICE_IDENTITY_SOURCE, or, where it is unset, the platform the
 // service runs on. The token's audience is the checker's origin.
 type identitySource struct {
-	kind     string // sourceFile, sourceAWS, sourceGCP or sourceNone
-	path     string // a file's
+	// kind is sourceFile, sourceNone, or the platform's name.
+	kind     string
+	path     string   // a file's
+	platform Platform // a platform's
 	audience string
 	// detected says why the source was detected, and is set only where
 	// SENSIVE_SERVICE_IDENTITY_SOURCE is unset: a detected source that gets
@@ -120,46 +120,15 @@ type identitySource struct {
 // token for the checker's origin, or the JWT-SVID SPIRE's helper writes.
 const sensiveTokenFile = "/var/run/secrets/sensive.ai/serviceaccount/token"
 
-// podAWSVariables give a pod an AWS identity of its own: IRSA, and EKS Pod
-// Identity.
-var podAWSVariables = []string{"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI"}
-
-// platform is a platform a module carries a token source for, and how it
-// is told from the environment and the host's files: a variable it sets
-// for what it runs, or the machine's firmware file naming it.
-type platform struct {
-	name         string
-	variables    []string
-	firmware     string
-	firmwareName string // what the firmware file holds on the platform
-}
-
-// platforms are the platforms, in the order detection asks.
-var platforms = []platform{
-	{
-		name: sourceAWS,
-		// Lambda, ECS, a web identity.
-		variables:    []string{"AWS_LAMBDA_FUNCTION_NAME", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE"},
-		firmware:     "/sys/class/dmi/id/sys_vendor",
-		firmwareName: "Amazon EC2",
-	},
-	{
-		name: sourceGCP,
-		// Cloud Run, Cloud Run jobs, App Engine.
-		variables:    []string{"K_SERVICE", "CLOUD_RUN_JOB", "GAE_SERVICE"},
-		firmware:     "/sys/class/dmi/id/product_name",
-		firmwareName: "Google Compute Engine",
-	},
-}
-
 // settingsFrom reads the settings from an environment, as os.LookupEnv
 // does: each value trimmed, an empty one unset, and every value spelled
 // exactly as the contract lists it. A value it cannot read is a
 // ConfigError naming the variable; a default never stands in for one.
-// Where SENSIVE_SERVICE_IDENTITY_SOURCE is unset, the identity source is
-// detected from the platforms the client carries a source for, the
-// environment, and the host's files, read through read.
-func settingsFrom(lookup func(string) (string, bool), carried []string, read func(path string) (string, bool)) (settings, error) {
+// SENSIVE_SERVICE_IDENTITY_SOURCE names a file, none, or one of the
+// identity's platforms; where it is unset, the identity source is detected
+// among the identity's platforms, from the environment and the host's
+// files, read through read.
+func settingsFrom(lookup func(string) (string, bool), identity Identity, read func(path string) (string, bool)) (settings, error) {
 	value := func(name string) string {
 		v, _ := lookup(name)
 		return strings.TrimSpace(v)
@@ -210,7 +179,8 @@ func settingsFrom(lookup func(string) (string, bool), carried []string, read fun
 		s.timeout = time.Duration(ms) * time.Millisecond
 	}
 
-	source, problem := identitySourceFrom(value(envIdentitySource), checker, value, carried, read)
+	host := host{getenv: value, readFile: read}
+	source, problem := identitySourceFrom(value(envIdentitySource), checker, identity, host)
 	if problem != "" {
 		return refuse(envIdentitySource, "%s", problem)
 	}
@@ -218,29 +188,43 @@ func settingsFrom(lookup func(string) (string, bool), carried []string, read fun
 	return s, nil
 }
 
+// host is the Host detection reads: the environment as settingsFrom reads
+// it, and the files read reads.
+type host struct {
+	getenv   func(string) string
+	readFile func(string) (string, bool)
+}
+
+func (h host) Getenv(name string) string           { return h.getenv(name) }
+func (h host) ReadFile(path string) (string, bool) { return h.readFile(path) }
+
 // identitySourceFrom is the identity source SENSIVE_SERVICE_IDENTITY_SOURCE
-// names, for the checker at checker, or the one detected where it is unset;
-// or the problem with what it names. A token goes only over https, or to a
-// loopback address: a named source with an http checker elsewhere is
-// refused, and a detected one is no token.
-func identitySourceFrom(text string, checker *url.URL, value func(string) string, carried []string, read func(string) (string, bool)) (identitySource, string) {
+// names, for the checker at checker, or the one detected among the
+// identity's platforms where it is unset; or the problem with what it
+// names. A token goes only over https, or to a loopback address: a named
+// source with an http checker elsewhere is refused, and a detected one is
+// no token.
+func identitySourceFrom(text string, checker *url.URL, identity Identity, h Host) (identitySource, string) {
 	plainHTTP := checker.Scheme == "http" && !isLoopback(checker.Hostname())
 	path, isFile := strings.CutPrefix(text, sourceFile+":")
 	var source identitySource
 	switch {
 	case text == "":
-		source = detect(value, carried, read)
+		source = detect(identity, h)
 		if plainHTTP && source.kind != sourceNone {
 			source = identitySource{kind: sourceNone, reason: noTokenHTTP}
 		}
 	case text == sourceNone:
 		source = identitySource{kind: sourceNone, reason: noTokenSet}
-	case text == sourceAWS, text == sourceGCP:
-		source = identitySource{kind: text}
 	case isFile && path != "":
 		source = identitySource{kind: sourceFile, path: path}
 	default:
-		return identitySource{}, fmt.Sprintf("is %q, want file:<path>, aws, gcp or none, or unset to detect one", text)
+		i := slices.IndexFunc(identity.platforms, func(p Platform) bool { return p.Name == text })
+		if i < 0 {
+			return identitySource{}, fmt.Sprintf("is %q, want file:<path> or none, or one of the platforms the service passes to FromEnv (%s), or unset to detect one",
+				text, strings.Join(identity.names(), ", "))
+		}
+		source = identitySource{kind: text, platform: identity.platforms[i]}
 	}
 	if text != "" && source.kind != sourceNone && plainHTTP {
 		return identitySource{}, fmt.Sprintf("is set, and %s is http to %s: a token goes only over https, or to a loopback address", envDACURL, checker.Hostname())
@@ -250,60 +234,31 @@ func identitySourceFrom(text string, checker *url.URL, value func(string) string
 }
 
 // detect is the identity source where SENSIVE_SERVICE_IDENTITY_SOURCE is
-// unset, found without the network. The first that holds:
-//
-//  1. The Sensive token file, which a pod mounts: file: it.
-//  2. On Kubernetes, aws where the client carries it and the pod has an
-//     AWS identity of its own; otherwise none, since a platform's
-//     credentials there may be the node's, which every pod on it shares.
-//  3. Of the platforms the client carries a source for, the one the
-//     service runs on; none where it runs on none of them, or on more
-//     than one.
-func detect(value func(string) string, carried []string, read func(string) (string, bool)) identitySource {
-	if _, ok := read(sensiveTokenFile); ok {
+// unset, found without the network. The Sensive token file, which a pod
+// mounts, comes first; then, of the identity's platforms, the one whose
+// Detect says the service runs on it: none where none does, or where more
+// than one does. On Kubernetes a platform answers only for an identity of
+// the pod's own, never the node's.
+func detect(identity Identity, h Host) identitySource {
+	if _, ok := h.ReadFile(sensiveTokenFile); ok {
 		return identitySource{kind: sourceFile, path: sensiveTokenFile, detected: sensiveTokenFile + " is there"}
 	}
-	if value("KUBERNETES_SERVICE_HOST") != "" {
-		if slices.Contains(carried, sourceAWS) {
-			for _, name := range podAWSVariables {
-				if value(name) != "" {
-					return identitySource{kind: sourceAWS, detected: "the pod's own: " + name + " is set"}
-				}
-			}
-		}
-		return identitySource{kind: sourceNone, reason: noTokenKubernetes}
-	}
 	var inPlay []identitySource
-	for _, p := range platforms {
-		if !slices.Contains(carried, p.name) {
-			continue
-		}
-		if why := runsOn(p, value, read); why != "" {
-			inPlay = append(inPlay, identitySource{kind: p.name, detected: why})
+	for _, p := range identity.platforms {
+		if why := p.Detect(h); why != "" {
+			inPlay = append(inPlay, identitySource{kind: p.Name, platform: p, detected: why})
 		}
 	}
-	switch len(inPlay) {
-	case 0:
-		return identitySource{kind: sourceNone, reason: noTokenUndetected}
-	case 1:
+	switch {
+	case len(inPlay) == 1:
 		return inPlay[0]
-	default:
+	case len(inPlay) > 1:
 		return identitySource{kind: sourceNone, reason: noTokenAmbiguous}
+	case h.Getenv("KUBERNETES_SERVICE_HOST") != "":
+		return identitySource{kind: sourceNone, reason: noTokenKubernetes}
+	default:
+		return identitySource{kind: sourceNone, reason: noTokenUndetected}
 	}
-}
-
-// runsOn says why the service runs on a platform, from a variable the
-// platform sets or the machine's firmware naming it; "" where it does not.
-func runsOn(p platform, value func(string) string, read func(string) (string, bool)) string {
-	for _, name := range p.variables {
-		if value(name) != "" {
-			return name + " is set"
-		}
-	}
-	if text, ok := read(p.firmware); ok && strings.TrimSpace(text) == p.firmwareName {
-		return p.firmware + " names " + p.firmwareName
-	}
-	return ""
 }
 
 // noCredential is what a check carries without the service's token.
@@ -317,14 +272,14 @@ func (s identitySource) describe() (said, warning string) {
 	case noTokenSet:
 		return "no token (" + envIdentitySource + " is none)", ""
 	case noTokenUndetected:
-		return "no token (no Sensive token file, and no platform it carries a token source for)", ""
+		return "no token (no Sensive token file, and none of the platforms passed to FromEnv)", ""
 	case noTokenKubernetes:
 		return "no token (Kubernetes, with no Sensive token file)",
 			fmt.Sprintf("on Kubernetes, with no token at %s: %s. Mount a projected service-account token there whose audience is %s, name the source in %s, or set it to none",
 				sensiveTokenFile, noCredential, s.audience, envIdentitySource)
 	case noTokenAmbiguous:
-		return "no token (more than one platform it carries a token source for)",
-			fmt.Sprintf("the service looks to run on more than one platform it carries a token source for, so which one checks carry is the service's to say: %s. Name it in %s, or set it to none",
+		return "no token (more than one of the platforms passed to FromEnv)",
+			fmt.Sprintf("the service looks to run on more than one of the platforms it passes to FromEnv, so which one checks carry is the service's to say: %s. Name it in %s, or set it to none",
 				noCredential, envIdentitySource)
 	case noTokenHTTP:
 		return "no token (the checker is plain http)",
@@ -342,9 +297,9 @@ func (s identitySource) describe() (said, warning string) {
 	return said, ""
 }
 
-// readPlatformFile reads one of the host's files that detection reads: a
+// readHostFile reads one of the host's files that detection reads: a
 // regular file, no more than a token may hold.
-func readPlatformFile(path string) (string, bool) {
+func readHostFile(path string) (string, bool) {
 	text, err := readBounded(path)
 	return text, err == nil
 }

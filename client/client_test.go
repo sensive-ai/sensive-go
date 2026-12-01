@@ -131,7 +131,7 @@ func serve(t *testing.T, c *checker, creds credentials.TransportCredentials) str
 // files detection reads, carrying no platform's token source.
 func clientFor(t *testing.T, env map[string]string, opts ...grpc.DialOption) *Client {
 	t.Helper()
-	s, err := settingsFrom(lookupIn(env), nil, noFiles)
+	s, err := settingsFrom(lookupIn(env), NoIdentity(), noFiles)
 	if err != nil {
 		t.Fatalf("settings: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestTheTargetIsTheURLsHostAndPort(t *testing.T) {
 }
 
 func TestARefusalNamesItsVariable(t *testing.T) {
-	_, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_MODE": "OFF"}), nil, noFiles)
+	_, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_MODE": "OFF"}), NoIdentity(), noFiles)
 	var refused *ConfigError
 	if !errors.As(err, &refused) || refused.Variable != "SENSIVE_MODE" || !strings.Contains(err.Error(), "SENSIVE_MODE") {
 		t.Fatalf("err = %v, want a ConfigError naming SENSIVE_MODE", err)

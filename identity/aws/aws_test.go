@@ -23,7 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +39,7 @@ import (
 const audience = "https://dac.example.com"
 
 // jwtFor is a JWT STS signed for an audience, the same for every call,
-// whose signature and expiry nothing here checks.
+// whose signature nothing here checks, expiring in 2100.
 func jwtFor(audience string) string {
 	part := func(v any) string {
 		data, _ := json.Marshal(v)
@@ -50,12 +50,12 @@ func jwtFor(audience string) string {
 }
 
 // fakeSTS is a stand-in for AWS STS's GetWebIdentityToken: it answers each
-// request with the next of its answers, and keeps what each asked for.
+// request with the next of its answers, a token or an error's code, and
+// keeps what each asked for.
 type fakeSTS struct {
-	mu       sync.Mutex
-	answers  []string // "token", "soon" (one expiring in 25 seconds), or an error's code
-	asked    []url.Values
-	answered int
+	mu      sync.Mutex
+	answers []string // "token", or an error's code
+	asked   []url.Values
 }
 
 func (s *fakeSTS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -70,38 +70,21 @@ func (s *fakeSTS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer, s.answers = s.answers[0], s.answers[1:]
 	}
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.answered++
-		s.mu.Unlock()
-	}()
 
 	w.Header().Set("Content-Type", "text/xml")
-	life := 5 * time.Minute
-	switch answer {
-	case "token":
-	case "soon":
-		life = 25 * time.Second
-	default:
+	if answer != "token" {
 		w.WriteHeader(http.StatusBadRequest)
 		fmt.Fprintf(w, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>%s</Code><Message>refused</Message></Error><RequestId>r-1</RequestId></ErrorResponse>`, answer)
 		return
 	}
 	fmt.Fprintf(w, `<GetWebIdentityTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetWebIdentityTokenResult><WebIdentityToken>%s</WebIdentityToken><Expiration>%s</Expiration></GetWebIdentityTokenResult><ResponseMetadata><RequestId>r-1</RequestId></ResponseMetadata></GetWebIdentityTokenResponse>`,
-		jwtFor(r.PostForm.Get("Audience.member.1")), time.Now().Add(life).UTC().Format(time.RFC3339))
+		jwtFor(r.PostForm.Get("Audience.member.1")), time.Now().Add(5*time.Minute).UTC().Format(time.RFC3339))
 }
 
 func (s *fakeSTS) requests() []url.Values {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]url.Values(nil), s.asked...)
-}
-
-// settled reports whether every request has had its answer.
-func (s *fakeSTS) settled() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.answered == len(s.asked)
 }
 
 // stubbed points the AWS SDK at a stand-in STS, with static credentials
@@ -127,15 +110,11 @@ func stubbed(t *testing.T, answers ...string) *fakeSTS {
 	return stub
 }
 
-func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
+func TestATokenIsAskedForTheCheckersOrigin(t *testing.T) {
 	stub := stubbed(t)
-	source := newToken(audience, holdRefusal)
-
-	for range 3 {
-		token, err := source.Token(context.Background())
-		if err != nil || token != jwtFor(audience) {
-			t.Fatalf("Token = %q, %v", token, err)
-		}
+	token, err := (&stsTokens{}).fetch(context.Background(), audience)
+	if err != nil || token != jwtFor(audience) {
+		t.Fatalf("fetch = %q, %v", token, err)
 	}
 	asked := stub.requests()
 	if len(asked) != 1 {
@@ -144,6 +123,7 @@ func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
 	for name, want := range map[string]string{
 		"Action":            "GetWebIdentityToken",
 		"Audience.member.1": audience,
+		"Audience.member.2": "",
 		"SigningAlgorithm":  "ES384",
 		"DurationSeconds":   "300",
 	} {
@@ -155,7 +135,7 @@ func TestATokenIsAskedForTheCheckersOriginAndHeld(t *testing.T) {
 
 func TestASessionEndingSoonGetsAOneMinuteToken(t *testing.T) {
 	stub := stubbed(t, "SessionDurationEscalationException")
-	if _, err := newToken(audience, holdRefusal).Token(context.Background()); err != nil {
+	if _, err := (&stsTokens{}).fetch(context.Background(), audience); err != nil {
 		t.Fatal(err)
 	}
 	asked := stub.requests()
@@ -166,7 +146,7 @@ func TestASessionEndingSoonGetsAOneMinuteToken(t *testing.T) {
 
 func TestFederationTurnedOffSaysHowToTurnItOn(t *testing.T) {
 	stubbed(t, "OutboundWebIdentityFederationDisabledException")
-	_, err := newToken(audience, holdRefusal).Token(context.Background())
+	_, err := (&stsTokens{}).fetch(context.Background(), audience)
 	if err == nil || !strings.Contains(err.Error(), "aws iam enable-outbound-web-identity-federation") {
 		t.Fatalf("err = %v, want the command that turns federation on", err)
 	}
@@ -176,85 +156,68 @@ func TestNoRegionSaysSo(t *testing.T) {
 	stubbed(t)
 	t.Setenv("AWS_REGION", "")
 	t.Setenv("AWS_DEFAULT_REGION", "")
-	_, err := newToken(audience, holdRefusal).Token(context.Background())
+	_, err := (&stsTokens{}).fetch(context.Background(), audience)
 	if err == nil || !strings.Contains(err.Error(), "AWS_REGION") {
 		t.Fatalf("err = %v, want one naming AWS_REGION", err)
 	}
 }
 
-func TestARefusalIsHeldSoTheChecksAfterItFailWithItAndDoNotAskSTS(t *testing.T) {
-	stub := stubbed(t, "AccessDenied")
-	// An hour's hold, so the test holds whatever the machine's speed.
-	source := newToken(audience, time.Hour)
+// caseHost is the host an environment case describes: its variables, and
+// its files and no other.
+type caseHost struct {
+	env, files map[string]string
+}
 
-	var checks sync.WaitGroup
-	errs := make(chan error, 4)
-	for range 3 {
-		checks.Go(func() {
-			_, err := source.Token(context.Background())
-			errs <- err
+func (h caseHost) Getenv(name string) string { return strings.TrimSpace(h.env[name]) }
+
+func (h caseHost) ReadFile(path string) (string, bool) {
+	text, ok := h.files[path]
+	return text, ok
+}
+
+func TestDetectionFollowsTheContract(t *testing.T) {
+	data, err := os.ReadFile("testdata/environment.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Environment []struct {
+			Name     string            `json:"name"`
+			Env      map[string]string `json:"env"`
+			Files    map[string]string `json:"files"`
+			Carries  []string          `json:"carries"`
+			Settings *struct {
+				TokenSource *struct {
+					Kind   string `json:"kind"`
+					Reason string `json:"reason"`
+				} `json:"token_source"`
+			} `json:"settings"`
+		} `json:"environment"`
+	}
+	if err := json.Unmarshal(data, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	for _, tc := range corpus.Environment {
+		// The cases where detection asks this platform alone.
+		if tc.Settings == nil || tc.Settings.TokenSource == nil || strings.TrimSpace(tc.Env["SENSIVE_SERVICE_IDENTITY_SOURCE"]) != "" ||
+			len(tc.Carries) != 1 || tc.Carries[0] != "aws" {
+			continue
+		}
+		if _, ok := tc.Files["/var/run/secrets/sensive.ai/serviceaccount/token"]; ok {
+			continue
+		}
+		ran++
+		t.Run(tc.Name, func(t *testing.T) {
+			source := tc.Settings.TokenSource
+			want := source.Kind == "aws" || source.Reason == "http"
+			if got := detect(caseHost{env: tc.Env, files: tc.Files}); (got != "") != want {
+				t.Errorf("detect = %q, want detected: %v", got, want)
+			}
 		})
 	}
-	checks.Wait()
-	_, err := source.Token(context.Background())
-	errs <- err
-	close(errs)
-	for err := range errs {
-		if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
-			t.Errorf("err = %v, want STS's refusal", err)
-		}
-	}
-	if n := len(stub.requests()); n != 1 {
-		t.Errorf("STS was asked %d times, want once", n)
-	}
-}
-
-func TestARefusalOfABackgroundRefreshIsHeldToo(t *testing.T) {
-	refusals := make([]string, 100)
-	for i := range refusals {
-		refusals[i] = "AccessDenied"
-	}
-	// A token inside the last 30 seconds of its life, which the cache serves
-	// while it asks STS for the next in the background, and STS refusing.
-	stub := stubbed(t, append([]string{"soon"}, refusals...)...)
-	source := newToken(audience, time.Hour)
-	check := func() {
-		t.Helper()
-		if token, err := source.Token(context.Background()); err != nil || token != jwtFor(audience) {
-			t.Fatalf("Token = %q, %v; want the token still held", token, err)
-		}
-	}
-
-	// The first check fetches the token; the second begins a refresh, which
-	// STS refuses.
-	check()
-	check()
-	for len(stub.requests()) < 2 || !stub.settled() {
-		runtime.Gosched()
-	}
-	// Unheld, each check after it would begin another, which reaches STS
-	// within moments.
-	for range 20 {
-		check()
-		time.Sleep(10 * time.Millisecond)
-	}
-	if n := len(stub.requests()); n != 2 {
-		t.Errorf("STS was asked %d times, want the token and one refresh", n)
-	}
-}
-
-func TestSTSIsAskedAgainOnceTheHoldOnARefusalHasPassed(t *testing.T) {
-	stub := stubbed(t, "AccessDenied")
-	source := newToken(audience, 0)
-
-	if _, err := source.Token(context.Background()); err == nil {
-		t.Fatal("want STS's refusal")
-	}
-	if token, err := source.Token(context.Background()); err != nil || token != jwtFor(audience) {
-		t.Fatalf("Token = %q, %v; want STS's token", token, err)
-	}
-	if n := len(stub.requests()); n != 2 {
-		t.Errorf("STS was asked %d times, want twice", n)
+	if ran == 0 {
+		t.Fatal("no case asks the aws platform alone")
 	}
 }
 
@@ -271,7 +234,7 @@ func (c *checker) CheckAccess(ctx context.Context, _ *accessv1.AccessCheckReques
 	return &accessv1.AccessCheckResponse{Result: accessv1.AccessDecision_ALLOW.Enum(), DecisionToken: proto.String("t")}, nil
 }
 
-func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
+func TestTheIdentityGivesTheClientsChecksSTSsToken(t *testing.T) {
 	stubbed(t)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -283,17 +246,19 @@ func TestImportingThePackageGivesTheClientsChecksTheToken(t *testing.T) {
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 	origin := "http://" + lis.Addr().String()
+	// On Lambda, the client detects AWS.
 	t.Setenv("SENSIVE_DAC_URL", origin+"/api/dac")
 	t.Setenv("SENSIVE_MODE", "ENFORCED")
-	t.Setenv("SENSIVE_SERVICE_IDENTITY_SOURCE", "aws")
+	t.Setenv("SENSIVE_SERVICE_IDENTITY_SOURCE", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("AWS_LAMBDA_FUNCTION_NAME", "billing-api")
 
-	client, err := sensiveclient.FromEnv()
+	client, err := sensiveclient.FromEnv(Identity())
 	if err != nil {
 		t.Fatalf("FromEnv: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	result := client.CheckAccess(context.Background(), &accessv1.AccessCheckRequest{})
-	if !result.Allowed() {
+	if result := client.CheckAccess(context.Background(), &accessv1.AccessCheckRequest{}); !result.Allowed() {
 		t.Fatalf("result = %+v", result)
 	}
 	if got := <-c.carried; len(got) != 1 || got[0] != "Bearer "+jwtFor(origin) {

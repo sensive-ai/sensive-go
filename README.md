@@ -11,20 +11,21 @@ SDK asks the Sensive Dynamic Access Checker for those decisions.
 The SDK is four Go modules. Most services want `grpc`; use `client` on its
 own when you have an authorization layer of your own, or a framework
 without an integration. A service on AWS or GCP adds that platform's
-module too, which gives its checks the service's own identity.
+identity module too, and passes its identity to the client, which gives
+its checks the service's own identity.
 
 | Module | Package | Use it for |
 |---|---|---|
 | [`grpc`](./grpc/README.md) | `sensivegrpc` | Gating a Go gRPC service: server interceptors that read the access-control options on each method and ask the checker |
 | [`client`](./client/README.md) | `sensiveclient` | Asking the checker directly |
-| [`aws`](./aws/README.md) | `sensiveaws` | The service's identity on AWS: a token STS signs for the role it runs as |
-| [`gcp`](./gcp/README.md) | `sensivegcp` | The service's identity on GCP: a token the metadata server signs for its service account |
+| [`identity/aws`](./identity/aws/README.md) | `sensiveaws` | The service's identity on AWS: a token STS signs for the role it runs as |
+| [`identity/gcp`](./identity/gcp/README.md) | `sensivegcp` | The service's identity on GCP: a token the metadata server signs for its service account |
 
 ```bash
-go get github.com/sensive-ai/sensive-go/grpc     # the gRPC integration
-go get github.com/sensive-ai/sensive-go/client   # the client on its own
-go get github.com/sensive-ai/sensive-go/aws      # on AWS
-go get github.com/sensive-ai/sensive-go/gcp      # on GCP
+go get github.com/sensive-ai/sensive-go/grpc           # the gRPC integration
+go get github.com/sensive-ai/sensive-go/client         # the client on its own
+go get github.com/sensive-ai/sensive-go/identity/aws   # on AWS
+go get github.com/sensive-ai/sensive-go/identity/gcp   # on GCP
 ```
 
 Then follow that module's README, which walks you through setting it up.
@@ -46,8 +47,8 @@ The SDK follows semantic versioning and is at v0:
   [release notes](https://github.com/sensive-ai/sensive-go/releases) say
   what to change.
 
-Use the same minor version of every module: `grpc`, `aws` and `gcp` v0.2.x
-with `client` v0.2.x.
+Use the same minor version of every module: `grpc`, `identity/aws` and
+`identity/gcp` v0.2.x with `client` v0.2.x.
 
 Each module requires the Go release its `go.mod` names, or a newer one,
 and no newer version of a dependency than the SDK needs, so adding the

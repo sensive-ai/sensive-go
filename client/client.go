@@ -22,7 +22,9 @@
 //
 // The client keeps the contract every Sensive SDK keeps with the environment
 // it runs in (README.md, "Configuration"): its settings come from the
-// environment and nowhere else, and it alone decides what a check returns
+// environment and nowhere else, but for the identity the service passes in
+// code, which says only which platforms its token may come from (README.md,
+// "Your service's identity"), and it alone decides what a check returns
 // when the mode says checks are not enforced or the checker gives no
 // decision. A check always returns ALLOW or DENY, so every SDK built on the
 // client, and every service that calls it, decides the same way.
@@ -130,18 +132,25 @@ var _ AccessChecker = (*Client)(nil)
 
 // FromEnv returns the client the environment configures (environment.go):
 // the checker in SENSIVE_DAC_URL, in the mode SENSIVE_MODE names, with the
-// token SENSIVE_SERVICE_IDENTITY_SOURCE names, or the platform's where it
-// is unset. An environment it cannot read is an error naming the variable
-// (*ConfigError). It logs once what it read, never a token, and warns when
-// checks will carry no token where the service may expect one.
+// service's identity. The identity is the platforms the service takes a
+// token from (identity.go), such as sensiveaws.Identity(), several in
+// Detect, or NoIdentity(); the client uses the one
+// SENSIVE_SERVICE_IDENTITY_SOURCE names, or, where it is unset, the one
+// the service runs on. An environment it cannot read is an error naming
+// the variable (*ConfigError). It logs once what it read, never a token,
+// and warns when checks will carry no token where the service may expect
+// one.
 //
 // The options are gRPC's, for the connection only: a private certificate
 // authority, interceptors, keepalive. They are applied after the client's
 // own, so one that sets the transport credentials replaces the client's;
 // they never change where the client connects. The connection is made on
 // the first check.
-func FromEnv(opts ...grpc.DialOption) (*Client, error) {
-	s, err := settingsFrom(os.LookupEnv, carriedPlatforms(), readPlatformFile)
+func FromEnv(identity Identity, opts ...grpc.DialOption) (*Client, error) {
+	if err := identity.check(); err != nil {
+		return nil, err
+	}
+	s, err := settingsFrom(os.LookupEnv, identity, readHostFile)
 	if err != nil {
 		return nil, err
 	}
@@ -158,19 +167,14 @@ func FromEnv(opts ...grpc.DialOption) (*Client, error) {
 	return client, nil
 }
 
-// newClient is the client for settings already resolved. A token source the
-// environment names that the client cannot serve is a ConfigError.
+// newClient is the client for settings already resolved.
 func newClient(s settings, opts ...grpc.DialOption) (*Client, error) {
 	client := &Client{settings: s, inFlight: make(chan struct{}, logOnlyInFlight)}
 	if s.mode == ModeDisabled {
 		return client, nil
 	}
 	if s.source.kind != sourceNone {
-		tokens, err := newTokenProvider(s.source, s.timeout)
-		if err != nil {
-			return nil, err
-		}
-		client.tokens = tokens
+		client.tokens = newTokenProvider(s.source, s.timeout)
 	}
 	transport := insecure.NewCredentials()
 	if s.secure {

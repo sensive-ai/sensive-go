@@ -1,0 +1,1390 @@
+{
+  "about": "The environment contract every Sensive SDK keeps, configured by the environment alone. `environment` lists environments and, for each, the settings a client must resolve or the variable it must refuse. `checks` lists checks: in a mode, against a checker that behaves one way, what the client sends and what it returns. `failures` lists checks the caller could not build, such as one whose owner lookup failed: in each mode, what the client returns, sending nothing. In a check's env, `$CHECKER` is the URL of the test's own fake checker, `$TOKEN` a JWT the test makes, signed by nothing the client checks, whose `aud` is the fake's origin and whose `exp` is an hour away, `$TOKEN_FILE` a file the test writes holding `$TOKEN` and a newline, `$OTHER_TOKEN_FILE` the same for the audience `https://elsewhere.example.com`, and `$NO_TOKEN_FILE` a path where there is no file. An environment case's `files` are the files of the host it runs on, by path, which token-source detection reads, and no other file is there; a check case's host has none. Its `carries` lists the platform token sources the client carries, `aws` and `gcp`: a companion package imported, or a crate feature built; a case without it, and every check case, carries none. A resolved `token_source` that was detected says `detected: true`; one with no token names its `reason`: `set` (it is `none`), `undetected` (no Sensive token file, and no platform the client carries a source for is the one it runs on), `kubernetes` (on Kubernetes, with no Sensive token file and no source of the pod's own), `ambiguous` (more than one platform the client carries a source for is the one it runs on) or `http` (a source detected, and a plain http checker elsewhere). A check's `sent` names the `authorization` header the fake received, `null` when there was none.",
+  "environment": [
+    {
+      "name": "only the required variables: every default applies",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "every variable set",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_ENVIRONMENT": "TEST_DATA",
+        "SENSIVE_TIMEOUT_MS": "250",
+        "SENSIVE_MODE": "LOG_ONLY"
+      },
+      "settings": {
+        "mode": "LOG_ONLY",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "TEST_DATA",
+        "timeout_ms": 250,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "ENFORCED named explicitly",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_MODE": "ENFORCED"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "http is accepted",
+      "env": {
+        "SENSIVE_DAC_URL": "http://localhost:3010/api/dac"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "http://localhost:3010/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "values are trimmed",
+      "env": {
+        "SENSIVE_DAC_URL": "  https://dac.example.com/api/dac\n",
+        "SENSIVE_ENVIRONMENT": " TEST_DATA ",
+        "SENSIVE_TIMEOUT_MS": " 250 ",
+        "SENSIVE_MODE": " LOG_ONLY "
+      },
+      "settings": {
+        "mode": "LOG_ONLY",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "TEST_DATA",
+        "timeout_ms": 250,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "an empty value is unset, so the default applies",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_ENVIRONMENT": "",
+        "SENSIVE_TIMEOUT_MS": "   ",
+        "SENSIVE_MODE": ""
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "DISABLED needs nothing else",
+      "env": {
+        "SENSIVE_MODE": "DISABLED"
+      },
+      "settings": {
+        "mode": "DISABLED"
+      }
+    },
+    {
+      "name": "DISABLED reads nothing else, so invalid values do not matter",
+      "env": {
+        "SENSIVE_MODE": "DISABLED",
+        "SENSIVE_DAC_URL": "ftp://dac.example.com",
+        "SENSIVE_ENVIRONMENT": "STAGING",
+        "SENSIVE_TIMEOUT_MS": "soon"
+      },
+      "settings": {
+        "mode": "DISABLED"
+      }
+    },
+    {
+      "name": "a file token source: the audience is the checker's origin",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:/var/run/secrets/sensive/token"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "file",
+          "path": "/var/run/secrets/sensive/token",
+          "audience": "https://dac.example.com"
+        }
+      }
+    },
+    {
+      "name": "the aws token source",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "aws"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com"
+        }
+      }
+    },
+    {
+      "name": "the gcp token source",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com"
+        }
+      }
+    },
+    {
+      "name": "the audience keeps a port that is not the scheme's default",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com:8443/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com:8443/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com:8443"
+        }
+      }
+    },
+    {
+      "name": "the audience leaves out the scheme's default port",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com:443/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com:443/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com"
+        }
+      }
+    },
+    {
+      "name": "a token source over http to a loopback address",
+      "env": {
+        "SENSIVE_DAC_URL": "http://127.0.0.1:3010/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:/var/run/secrets/sensive/token"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "http://127.0.0.1:3010/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "file",
+          "path": "/var/run/secrets/sensive/token",
+          "audience": "http://127.0.0.1:3010"
+        }
+      }
+    },
+    {
+      "name": "a token source over http to localhost",
+      "env": {
+        "SENSIVE_DAC_URL": "http://localhost:3010/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "http://localhost:3010/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "http://localhost:3010"
+        }
+      }
+    },
+    {
+      "name": "a token source over http to the IPv6 loopback address",
+      "env": {
+        "SENSIVE_DAC_URL": "http://[::1]:3010/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "http://[::1]:3010/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "http://[::1]:3010"
+        }
+      }
+    },
+    {
+      "name": "the token source is trimmed",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "  gcp  "
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com"
+        }
+      }
+    },
+    {
+      "name": "an empty token source is unset: detected, and here nothing is",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "   "
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "DISABLED does not read the token source",
+      "env": {
+        "SENSIVE_MODE": "DISABLED",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "vault"
+      },
+      "settings": {
+        "mode": "DISABLED"
+      }
+    },
+    {
+      "name": "none turns the token off",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "none"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "set"
+        }
+      }
+    },
+    {
+      "name": "none turns the token off whatever the client carries",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "none"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "set"
+        }
+      }
+    },
+    {
+      "name": "a token source named is not replaced by the one detected",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com"
+        }
+      }
+    },
+    {
+      "name": "unset with the Sensive token file: that file",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac"
+      },
+      "files": {
+        "/var/run/secrets/sensive.ai/serviceaccount/token": "token\n"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "file",
+          "path": "/var/run/secrets/sensive.ai/serviceaccount/token",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Lambda with the Sensive token file, carrying aws: the file comes first",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api"
+      },
+      "files": {
+        "/var/run/secrets/sensive.ai/serviceaccount/token": "token\n"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "file",
+          "path": "/var/run/secrets/sensive.ai/serviceaccount/token",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes with the Sensive token file: that file",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "files": {
+        "/var/run/secrets/sensive.ai/serviceaccount/token": "token\n"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "file",
+          "path": "/var/run/secrets/sensive.ai/serviceaccount/token",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes without the Sensive token file: no token",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "kubernetes"
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes with IRSA, carrying aws: aws",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes with EKS Pod Identity, carrying aws: aws",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://169.254.170.23/v1/credentials"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes carrying gcp: never the metadata server's identity, which may be the node's",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "carries": [
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "kubernetes"
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes carrying aws, with no AWS identity of the pod's own: never the node's",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "kubernetes"
+        }
+      }
+    },
+    {
+      "name": "unset on Lambda, carrying aws: aws",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Lambda, carrying aws and gcp: aws, the platform it runs on",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api"
+      },
+      "carries": [
+        "aws",
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes with IRSA, carrying no aws: no token",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"
+      },
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "kubernetes"
+        }
+      }
+    },
+    {
+      "name": "unset on Cloud Run, carrying gcp: gcp",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "K_SERVICE": "billing-api"
+      },
+      "carries": [
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Cloud Run, carrying aws and gcp: gcp, the platform it runs on",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "K_SERVICE": "billing-api"
+      },
+      "carries": [
+        "aws",
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset where AWS's and Google's environments both are, carrying aws and gcp: no token, since which is the service's to name",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api",
+        "K_SERVICE": "billing-api"
+      },
+      "carries": [
+        "aws",
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "ambiguous"
+        }
+      }
+    },
+    {
+      "name": "unset off every platform, carrying aws: no token",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "unset on Cloud Run, carrying aws alone: no token",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "K_SERVICE": "billing-api"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "undetected"
+        }
+      }
+    },
+    {
+      "name": "unset on ECS, carrying aws: aws",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/task"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on an EC2 instance, carrying aws: aws",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac"
+      },
+      "files": {
+        "/sys/class/dmi/id/sys_vendor": "Amazon EC2\n"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset in a Cloud Run job, carrying gcp: gcp",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "CLOUD_RUN_JOB": "billing-export"
+      },
+      "carries": [
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on App Engine, carrying gcp: gcp",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "GAE_SERVICE": "default"
+      },
+      "carries": [
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on a Compute Engine instance, carrying gcp: gcp",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac"
+      },
+      "files": {
+        "/sys/class/dmi/id/product_name": "Google Compute Engine\n"
+      },
+      "carries": [
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "gcp",
+          "audience": "https://dac.example.com",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes on a Compute Engine node, carrying gcp: never the node's identity",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "files": {
+        "/sys/class/dmi/id/product_name": "Google Compute Engine\n"
+      },
+      "carries": [
+        "gcp"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "kubernetes"
+        }
+      }
+    },
+    {
+      "name": "unset on Kubernetes on an EC2 node, carrying aws: never the node's identity",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "files": {
+        "/sys/class/dmi/id/sys_vendor": "Amazon EC2\n"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "https://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "kubernetes"
+        }
+      }
+    },
+    {
+      "name": "unset on Lambda, carrying aws, with a plain http checker on a loopback address: aws",
+      "env": {
+        "SENSIVE_DAC_URL": "http://127.0.0.1:3010/api/dac",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "http://127.0.0.1:3010/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "aws",
+          "audience": "http://127.0.0.1:3010",
+          "detected": true
+        }
+      }
+    },
+    {
+      "name": "unset on Lambda, carrying aws, with a plain http checker elsewhere: no token, nothing refused",
+      "env": {
+        "SENSIVE_DAC_URL": "http://dac.example.com/api/dac",
+        "AWS_LAMBDA_FUNCTION_NAME": "billing-api"
+      },
+      "carries": [
+        "aws"
+      ],
+      "settings": {
+        "mode": "ENFORCED",
+        "dac_url": "http://dac.example.com/api/dac",
+        "environment": "PRODUCTION_DATA",
+        "timeout_ms": 5000,
+        "token_source": {
+          "kind": "none",
+          "reason": "http"
+        }
+      }
+    },
+    {
+      "name": "LOG_ONLY needs the URL",
+      "env": {
+        "SENSIVE_MODE": "LOG_ONLY"
+      },
+      "refuses": "SENSIVE_DAC_URL"
+    },
+    {
+      "name": "the URL is required",
+      "env": {},
+      "refuses": "SENSIVE_DAC_URL"
+    },
+    {
+      "name": "a blank URL is unset",
+      "env": {
+        "SENSIVE_DAC_URL": "  "
+      },
+      "refuses": "SENSIVE_DAC_URL"
+    },
+    {
+      "name": "a URL that is not https or http",
+      "env": {
+        "SENSIVE_DAC_URL": "ftp://dac.example.com/api/dac"
+      },
+      "refuses": "SENSIVE_DAC_URL"
+    },
+    {
+      "name": "a URL with no scheme",
+      "env": {
+        "SENSIVE_DAC_URL": "dac.example.com/api/dac"
+      },
+      "refuses": "SENSIVE_DAC_URL"
+    },
+    {
+      "name": "a URL with no host",
+      "env": {
+        "SENSIVE_DAC_URL": "https:///api/dac"
+      },
+      "refuses": "SENSIVE_DAC_URL"
+    },
+    {
+      "name": "the environment is spelled as listed, case included",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_ENVIRONMENT": "test_data"
+      },
+      "refuses": "SENSIVE_ENVIRONMENT"
+    },
+    {
+      "name": "an environment that is not one of the two",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_ENVIRONMENT": "STAGING"
+      },
+      "refuses": "SENSIVE_ENVIRONMENT"
+    },
+    {
+      "name": "the mode is spelled as listed, case included",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_MODE": "log_only"
+      },
+      "refuses": "SENSIVE_MODE"
+    },
+    {
+      "name": "a mode spelled with a dash",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_MODE": "LOG-ONLY"
+      },
+      "refuses": "SENSIVE_MODE"
+    },
+    {
+      "name": "a mode that is not one of the three",
+      "env": {
+        "SENSIVE_MODE": "OFF"
+      },
+      "refuses": "SENSIVE_MODE"
+    },
+    {
+      "name": "a zero timeout",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_TIMEOUT_MS": "0"
+      },
+      "refuses": "SENSIVE_TIMEOUT_MS"
+    },
+    {
+      "name": "a negative timeout",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_TIMEOUT_MS": "-5"
+      },
+      "refuses": "SENSIVE_TIMEOUT_MS"
+    },
+    {
+      "name": "a timeout that is not a whole number",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_TIMEOUT_MS": "1.5"
+      },
+      "refuses": "SENSIVE_TIMEOUT_MS"
+    },
+    {
+      "name": "a timeout with a unit",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_TIMEOUT_MS": "5s"
+      },
+      "refuses": "SENSIVE_TIMEOUT_MS"
+    },
+    {
+      "name": "a timeout with a sign",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_TIMEOUT_MS": "+250"
+      },
+      "refuses": "SENSIVE_TIMEOUT_MS"
+    },
+    {
+      "name": "a token source that is not one of the three",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "vault"
+      },
+      "refuses": "SENSIVE_SERVICE_IDENTITY_SOURCE"
+    },
+    {
+      "name": "the token source is spelled as listed, case included",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "AWS"
+      },
+      "refuses": "SENSIVE_SERVICE_IDENTITY_SOURCE"
+    },
+    {
+      "name": "a file token source with no path",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:"
+      },
+      "refuses": "SENSIVE_SERVICE_IDENTITY_SOURCE"
+    },
+    {
+      "name": "a token source over http to another host",
+      "env": {
+        "SENSIVE_DAC_URL": "http://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "gcp"
+      },
+      "refuses": "SENSIVE_SERVICE_IDENTITY_SOURCE"
+    },
+    {
+      "name": "none is spelled as listed, case included",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "None"
+      },
+      "refuses": "SENSIVE_SERVICE_IDENTITY_SOURCE"
+    }
+  ],
+  "checks": [
+    {
+      "name": "ENFORCED: the checker allows",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_ENVIRONMENT": "TEST_DATA"
+      },
+      "checker": "ALLOW",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "TEST_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": true,
+        "source": "CHECKER"
+      }
+    },
+    {
+      "name": "ENFORCED: the checker denies",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER"
+      },
+      "checker": "DENY",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "DENY",
+        "token": true,
+        "source": "CHECKER"
+      }
+    },
+    {
+      "name": "ENFORCED: the checker does not answer within the timeout",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_TIMEOUT_MS": "50"
+      },
+      "checker": "HANG",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "DENY",
+        "token": false,
+        "source": "TIMEOUT"
+      }
+    },
+    {
+      "name": "ENFORCED: the checker answers with an error",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER"
+      },
+      "checker": "ERROR",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "DENY",
+        "token": false,
+        "source": "FAILURE"
+      }
+    },
+    {
+      "name": "ENFORCED: the checker's answer carries no decision",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER"
+      },
+      "checker": "NO_DECISION",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "DENY",
+        "token": false,
+        "source": "FAILURE"
+      }
+    },
+    {
+      "name": "LOG_ONLY: the checker would allow",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_MODE": "LOG_ONLY",
+        "SENSIVE_ENVIRONMENT": "TEST_DATA"
+      },
+      "checker": "ALLOW",
+      "waits": false,
+      "sent": {
+        "mode": "LOG_ONLY",
+        "environment": "TEST_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "LOG_ONLY: the checker would deny",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_MODE": "LOG_ONLY"
+      },
+      "checker": "DENY",
+      "waits": false,
+      "sent": {
+        "mode": "LOG_ONLY",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "LOG_ONLY: the checker does not answer",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_MODE": "LOG_ONLY",
+        "SENSIVE_TIMEOUT_MS": "50"
+      },
+      "checker": "HANG",
+      "waits": false,
+      "sent": {
+        "mode": "LOG_ONLY",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "LOG_ONLY: the checker answers with an error",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_MODE": "LOG_ONLY"
+      },
+      "checker": "ERROR",
+      "waits": false,
+      "sent": {
+        "mode": "LOG_ONLY",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "DISABLED: nothing is sent",
+      "env": {
+        "SENSIVE_MODE": "DISABLED"
+      },
+      "checker": "ALLOW",
+      "waits": false,
+      "sent": null,
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "ENFORCED: the token file's token is the bearer credential",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:$TOKEN_FILE"
+      },
+      "checker": "ALLOW",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": "Bearer $TOKEN"
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": true,
+        "source": "CHECKER"
+      }
+    },
+    {
+      "name": "LOG_ONLY: the token file's token is the bearer credential",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:$TOKEN_FILE",
+        "SENSIVE_MODE": "LOG_ONLY"
+      },
+      "checker": "ALLOW",
+      "waits": false,
+      "sent": {
+        "mode": "LOG_ONLY",
+        "environment": "PRODUCTION_DATA",
+        "authorization": "Bearer $TOKEN"
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "ENFORCED: a token minted for another audience is never sent",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:$OTHER_TOKEN_FILE"
+      },
+      "checker": "ALLOW",
+      "waits": true,
+      "sent": null,
+      "result": {
+        "decision": "DENY",
+        "token": false,
+        "source": "FAILURE"
+      }
+    },
+    {
+      "name": "ENFORCED: a token file that cannot be read fails the check, sending nothing",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "file:$NO_TOKEN_FILE"
+      },
+      "checker": "ALLOW",
+      "waits": true,
+      "sent": null,
+      "result": {
+        "decision": "DENY",
+        "token": false,
+        "source": "FAILURE"
+      }
+    },
+    {
+      "name": "ENFORCED, none: the check carries no credential",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "SENSIVE_SERVICE_IDENTITY_SOURCE": "none"
+      },
+      "checker": "ALLOW",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": true,
+        "source": "CHECKER"
+      }
+    },
+    {
+      "name": "ENFORCED, unset on Kubernetes without the Sensive token file: the check goes without a credential",
+      "env": {
+        "SENSIVE_DAC_URL": "$CHECKER",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1"
+      },
+      "checker": "ALLOW",
+      "waits": true,
+      "sent": {
+        "mode": "ENFORCED",
+        "environment": "PRODUCTION_DATA",
+        "authorization": null
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": true,
+        "source": "CHECKER"
+      }
+    }
+  ],
+  "failures": [
+    {
+      "name": "ENFORCED: a check that could not be built is DENY",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac"
+      },
+      "result": {
+        "decision": "DENY",
+        "token": false,
+        "source": "FAILURE"
+      }
+    },
+    {
+      "name": "LOG_ONLY: a check that could not be built is ALLOW",
+      "env": {
+        "SENSIVE_DAC_URL": "https://dac.example.com/api/dac",
+        "SENSIVE_MODE": "LOG_ONLY"
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    },
+    {
+      "name": "DISABLED: a check that could not be built is ALLOW",
+      "env": {
+        "SENSIVE_MODE": "DISABLED"
+      },
+      "result": {
+        "decision": "ALLOW",
+        "token": false,
+        "source": "MODE"
+      }
+    }
+  ]
+}
