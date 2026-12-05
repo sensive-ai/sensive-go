@@ -47,27 +47,23 @@ const fileRecheck = time.Second
 // the life of the shortest token a platform signs, a minute.
 const refetchBeforeExpiry = 30 * time.Second
 
-// holdRefusal is how long a source's refusal is held: every check in that
-// time gets it, and none asks the source again. A platform's requests can
-// count against a quota its other workloads share, so a fleet the platform
-// refuses must not ask again with every check.
-const holdRefusal = time.Second
+// holdAnswer is how long a source's answer is held at least, so a platform
+// is asked at most once per holdAnswer, whatever it answers: every check in
+// that time gets a refusal, and a token serves at least that long, however
+// near its expiry it arrives, as one does that a platform hands out again
+// near its end, that reaches a host whose clock runs ahead, or that names
+// no expiry. A platform's requests can count against a quota its other
+// workloads share, so a fleet must not ask again with every check.
+const holdAnswer = time.Second
 
 // retryDetected is how often a detected source that got no token is asked
 // again, in the background.
 const retryDetected = time.Second
 
-// holdToken is the least time a platform's token is held, however near
-// its expiry it arrives, so the platform is asked at most once per
-// holdToken: as by a platform that hands out a token again near its end, a
-// host whose clock runs ahead of the platform's, or a token that names no
-// expiry.
-const holdToken = time.Second
-
 // tokenProvider is the source of the token a check carries, and the
 // checker's origin the token must be minted for. It runs one fetch at a
-// time, holds a platform's token until refetchBeforeExpiry of its expiry
-// and for holdToken at least, and holds a refusal for holdRefusal.
+// time, holds a platform's token until refetchBeforeExpiry of its expiry,
+// and holds each answer, a token or a refusal, for holdAnswer at least.
 type tokenProvider struct {
 	audience string
 	// fetch fetches a token: a platform's Fetch for the audience, or the
@@ -208,7 +204,7 @@ func (p *tokenProvider) current(ctx context.Context) (string, error) {
 	if valid && now.Before(refetchAt) {
 		return held, nil
 	}
-	if refused != nil && now.Sub(refusedAt) < holdRefusal {
+	if refused != nil && now.Sub(refusedAt) < holdAnswer {
 		if valid {
 			return held, nil
 		}
@@ -247,13 +243,13 @@ func (p *tokenProvider) fetchOnce() (any, error) {
 	if p.holds {
 		// A token that names no expiry, or is no JWT, has expired already;
 		// the check refuses the latter. Whatever its expiry, the token
-		// serves holdToken, and the checker, whose clock is the one that
+		// serves holdAnswer, and the checker, whose clock is the one that
 		// counts, decides whether it is still good.
 		expires := now
 		if c, err := claimsOf(token); err == nil && c.Exp > 0 {
 			expires = time.Unix(int64(c.Exp), 0)
 		}
-		least := now.Add(holdToken)
+		least := now.Add(holdAnswer)
 		p.token, p.expires, p.refetchAt = token, later(expires, least), later(expires.Add(-refetchBeforeExpiry), least)
 	}
 	return token, nil

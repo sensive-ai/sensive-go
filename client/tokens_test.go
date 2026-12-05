@@ -429,7 +429,7 @@ func TestARefusalIsHeldForASecond(t *testing.T) {
 		if n := src.asked.Load(); n != 1 {
 			t.Fatalf("the platform was asked %d times within the hold, want once", n)
 		}
-		time.Sleep(holdRefusal)
+		time.Sleep(holdAnswer)
 		p.bearer(context.Background())
 		if n := src.asked.Load(); n != 2 {
 			t.Errorf("the platform was asked %d times once the hold had passed, want twice", n)
@@ -479,7 +479,7 @@ func TestAPlatformThatAnswersWithATokenNearItsExpiryIsAskedAtMostOnceASecond(t *
 			t.Fatalf("the platform was asked %d times within a second of its answer, want once", n)
 		}
 
-		time.Sleep(holdToken)
+		time.Sleep(holdAnswer)
 		if got, _ := p.bearer(context.Background()); got != first {
 			t.Fatalf("bearer = %q; want the held token while the next is fetched", got)
 		}
@@ -504,7 +504,7 @@ func TestATokenThatNamesNoExpiryIsHeldForASecond(t *testing.T) {
 		if n := src.asked.Load(); n != 1 {
 			t.Fatalf("the platform was asked %d times within a second, want once", n)
 		}
-		time.Sleep(holdToken)
+		time.Sleep(holdAnswer)
 		p.bearer(context.Background())
 		if n := src.asked.Load(); n != 2 {
 			t.Errorf("the platform was asked %d times once a second had passed, want twice", n)
