@@ -145,7 +145,8 @@ var _ AccessChecker = (*Client)(nil)
 // authority, interceptors, keepalive. They are applied after the client's
 // own, so one that sets the transport credentials replaces the client's;
 // they never change where the client connects. The connection is made on
-// the first check.
+// the first check; a platform's first token is fetched as the client is
+// made, in the background.
 func FromEnv(identity Identity, opts ...grpc.DialOption) (*Client, error) {
 	if err := identity.check(); err != nil {
 		return nil, err
@@ -194,6 +195,9 @@ func newClient(s settings, opts ...grpc.DialOption) (*Client, error) {
 	}
 	client.conn = conn
 	client.authorization = accessv1.NewAuthorizationServiceClient(conn)
+	if client.tokens != nil {
+		client.tokens.start()
+	}
 	return client, nil
 }
 

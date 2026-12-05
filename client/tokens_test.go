@@ -296,6 +296,35 @@ func TestAHungDetectedSourceCostsOneCheckHalfItsTimeout(t *testing.T) {
 	})
 }
 
+func TestAPlatformsFirstTokenIsFetchedBeforeTheFirstCheckAsksForIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logged := captureLogs(t)
+		// A first fetch longer than a check waits for a detected source, as
+		// one that loads a platform's configuration and credentials can be.
+		firstFetch := checkTimeout/2 + checkTimeout/8
+		src := answeringWith(func(context.Context) (string, error) {
+			time.Sleep(firstFetch)
+			return tokenFor(t, 5*time.Minute), nil
+		})
+		p := provider(src, onLambda)
+		p.holds = true
+		p.start()
+		defer p.wait()
+
+		// The service starts serving a moment after it makes the client.
+		time.Sleep(checkTimeout / 4)
+		if header, err := p.bearer(context.Background()); !strings.HasPrefix(header, "Bearer ") || err != nil {
+			t.Fatalf("bearer = %q, %v; want the token fetched as the client was made", header, err)
+		}
+		if n := src.asked.Load(); n != 1 {
+			t.Errorf("the platform was asked %d times, want once", n)
+		}
+		if out := logged.String(); strings.Contains(out, "no token") {
+			t.Errorf("the first check warned of no token:\n%s", out)
+		}
+	})
+}
+
 func TestACallerThatStopsWaitingIsNotTheSourceFailing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
@@ -545,6 +574,28 @@ func TestAPlatformsTokenReachesTheChecker(t *testing.T) {
 	}
 	if got, want := (<-c.arrived).authorization, "Bearer "+jwtFor(t, origin); len(got) != 1 || got[0] != want {
 		t.Errorf("sent authorization %q, want the platform's token for %s", got, origin)
+	}
+}
+
+func TestTheClientAsksForAPlatformsFirstTokenAsItIsMade(t *testing.T) {
+	asked := make(chan string, 1)
+	platform := stubPlatform("aws", "AWS_LAMBDA_FUNCTION_NAME")
+	platform.Fetch = func(_ context.Context, audience string) (string, error) {
+		asked <- audience
+		return "", errors.New("refused")
+	}
+	s, err := settingsFrom(lookupIn(map[string]string{"SENSIVE_DAC_URL": audience + "/api/dac", "SENSIVE_SERVICE_IDENTITY_SOURCE": "aws"}),
+		NewIdentity(platform), noFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newClient(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if got := <-asked; got != audience {
+		t.Errorf("the platform was asked for a token for %q, want %q", got, audience)
 	}
 }
 

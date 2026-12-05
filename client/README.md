@@ -120,7 +120,9 @@ context's outgoing metadata is not sent to the checker.
 
 Getting a token counts toward the check's timeout: a check waits for it no
 longer than its own timeout, whatever the source is doing, while one fetch
-at a time runs on for the checks after it. A source the client detected
+at a time runs on for the checks after it. The first fetch from a platform
+starts as `FromEnv` makes the client, in the background, so the first
+check does not wait for all of it. A source the client detected
 never fails a check, even where the service passes one platform: when it
 cannot give a token, the check goes without one, and the client warns,
 naming the source but not its error. A check waits for the token at most

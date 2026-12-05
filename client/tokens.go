@@ -108,6 +108,17 @@ func newTokenProvider(s identitySource, timeout time.Duration) *tokenProvider {
 	return p
 }
 
+// start fetches a platform's first token in the background, as the client
+// is made, so the first check does not wait for all of a fetch that may
+// load the platform's configuration and credentials first. Close waits for
+// it.
+func (p *tokenProvider) start() {
+	if !p.holds {
+		return
+	}
+	p.retries.Go(func() { <-p.fetches.DoChan("", p.fetchOnce) })
+}
+
 // bearer is the authorization metadata a check carries, "" for none. A
 // source the environment names that gets no token fails the check. A
 // detected one leaves the check without one instead: a check waits on it
