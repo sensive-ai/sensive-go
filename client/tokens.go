@@ -57,10 +57,17 @@ const holdRefusal = time.Second
 // again, in the background.
 const retryDetected = time.Second
 
+// holdToken is the least time a platform's token is held, however near
+// its expiry it arrives, so the platform is asked at most once per
+// holdToken: as by a platform that hands out a token again near its end, a
+// host whose clock runs ahead of the platform's, or a token that names no
+// expiry.
+const holdToken = time.Second
+
 // tokenProvider is the source of the token a check carries, and the
 // checker's origin the token must be minted for. It runs one fetch at a
-// time, holds a platform's token until refetchBeforeExpiry of its expiry,
-// and holds a refusal for holdRefusal.
+// time, holds a platform's token until refetchBeforeExpiry of its expiry
+// and for holdToken at least, and holds a refusal for holdRefusal.
 type tokenProvider struct {
 	audience string
 	// fetch fetches a token: a platform's Fetch for the audience, or the
@@ -83,7 +90,8 @@ type tokenProvider struct {
 
 	mu        sync.Mutex
 	token     string    // the token held, "" for none
-	expires   time.Time // when it expires
+	expires   time.Time // when it stops serving
+	refetchAt time.Time // when the next is fetched, in the background
 	refused   error     // the last refusal
 	refusedAt time.Time // when it came
 	// failing is zero while a detected source gives tokens; otherwise it is
@@ -187,18 +195,17 @@ func (p *tokenProvider) authorization(ctx context.Context) (string, error) {
 	return bearerFor(token, p.audience)
 }
 
-// current is the token: the one held while it has refetchBeforeExpiry
-// left, or the held one while a fetch replaces it in the background, or
-// the refusal held; otherwise a fetch's. A check waits for a fetch no
-// longer than its own context allows, whatever the source does with the
-// context it is given.
+// current is the token: the one held until its refetch is due, or the held
+// one while a fetch replaces it in the background, or the refusal held;
+// otherwise a fetch's. A check waits for a fetch no longer than its own
+// context allows, whatever the source does with the context it is given.
 func (p *tokenProvider) current(ctx context.Context) (string, error) {
 	p.mu.Lock()
-	held, expires, refused, refusedAt := p.token, p.expires, p.refused, p.refusedAt
+	held, expires, refetchAt, refused, refusedAt := p.token, p.expires, p.refetchAt, p.refused, p.refusedAt
 	p.mu.Unlock()
 	now := time.Now()
 	valid := held != "" && now.Before(expires)
-	if valid && now.Before(expires.Add(-refetchBeforeExpiry)) {
+	if valid && now.Before(refetchAt) {
 		return held, nil
 	}
 	if refused != nil && now.Sub(refusedAt) < holdRefusal {
@@ -231,20 +238,33 @@ func (p *tokenProvider) fetchOnce() (any, error) {
 	token, err := p.fetch(ctx)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := time.Now()
 	if err != nil {
-		p.refused, p.refusedAt = err, time.Now()
+		p.refused, p.refusedAt = err, now
 		return "", err
 	}
 	p.refused = nil
 	if p.holds {
-		// A token that names no expiry, or is no JWT, is held for no time;
-		// the check refuses the latter.
-		p.token, p.expires = token, time.Now()
+		// A token that names no expiry, or is no JWT, has expired already;
+		// the check refuses the latter. Whatever its expiry, the token
+		// serves holdToken, and the checker, whose clock is the one that
+		// counts, decides whether it is still good.
+		expires := now
 		if c, err := claimsOf(token); err == nil && c.Exp > 0 {
-			p.expires = time.Unix(int64(c.Exp), 0)
+			expires = time.Unix(int64(c.Exp), 0)
 		}
+		least := now.Add(holdToken)
+		p.token, p.expires, p.refetchAt = token, later(expires, least), later(expires.Add(-refetchBeforeExpiry), least)
 	}
 	return token, nil
+}
+
+// later is the later of two times.
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // wait stops new retries and waits for those still in the background.

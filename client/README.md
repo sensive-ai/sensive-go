@@ -103,8 +103,10 @@ platforms it does.
 
 The client holds a platform's token until 30 seconds before it expires,
 by its `exp`, and fetches the next in the background while the held one
-still serves. A platform's refusal is held for a second, so a fleet the
-platform refuses does not ask it again with every check.
+still serves. A platform is asked at most once a second: its refusal is
+held for a second, and so is a token that arrives with less than 30
+seconds left, or with no `exp`, so neither a fleet the platform refuses
+nor a host whose clock runs ahead asks it again with every check.
 
 Whatever its source, the token's audience is your checker's origin, the
 scheme, host and port of `SENSIVE_DAC_URL`, and the client sends no token

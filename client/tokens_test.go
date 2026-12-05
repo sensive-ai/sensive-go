@@ -458,6 +458,60 @@ func TestARefusedRefetchLeavesTheHeldTokenServing(t *testing.T) {
 	})
 }
 
+func TestAPlatformThatAnswersWithATokenNearItsExpiryIsAskedAtMostOnceASecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Every token arrives within refetchBeforeExpiry of its expiry, as
+		// one a platform hands out again near its end does, or a one-minute
+		// token on a host whose clock runs ahead.
+		src := answeringWith(func(context.Context) (string, error) { return tokenFor(t, refetchBeforeExpiry/2), nil })
+		p := platformProvider(src)
+		first, err := p.bearer(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if got, err := p.bearer(context.Background()); got != first || err != nil {
+				t.Fatalf("bearer = %q, %v; want the token just fetched", got, err)
+			}
+			synctest.Wait()
+		}
+		if n := src.asked.Load(); n != 1 {
+			t.Fatalf("the platform was asked %d times within a second of its answer, want once", n)
+		}
+
+		time.Sleep(holdToken)
+		if got, _ := p.bearer(context.Background()); got != first {
+			t.Fatalf("bearer = %q; want the held token while the next is fetched", got)
+		}
+		synctest.Wait()
+		if n := src.asked.Load(); n != 2 {
+			t.Errorf("the platform was asked %d times once a second had passed, want twice", n)
+		}
+	})
+}
+
+func TestATokenThatNamesNoExpiryIsHeldForASecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := answeringWith(func(context.Context) (string, error) {
+			return jwtSigned(t, "ES384", map[string]any{"aud": audience}), nil
+		})
+		p := platformProvider(src)
+		for range 3 {
+			if header, err := p.bearer(context.Background()); header == "" || err != nil {
+				t.Fatalf("bearer = %q, %v; want the token", header, err)
+			}
+		}
+		if n := src.asked.Load(); n != 1 {
+			t.Fatalf("the platform was asked %d times within a second, want once", n)
+		}
+		time.Sleep(holdToken)
+		p.bearer(context.Background())
+		if n := src.asked.Load(); n != 2 {
+			t.Errorf("the platform was asked %d times once a second had passed, want twice", n)
+		}
+	})
+}
+
 // stubPlatform is a platform named name, detected where variable is set,
 // whose token the stub gives for the audience it is asked for.
 func stubPlatform(name, variable string) Platform {
