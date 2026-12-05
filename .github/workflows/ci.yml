@@ -13,7 +13,8 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
-  # What holds for the whole repository: formatting, and the license header.
+  # What holds for the whole repository: formatting, the license header,
+  # and one environment contract.
   repository:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -37,6 +38,17 @@ jobs:
               { echo "$f: no license header"; missing=1; }
           done
           exit $missing
+      # A module's release holds only its own directory, so each module that
+      # tests against the environment contract carries a copy of its cases.
+      # The copies are one file.
+      - name: One environment contract
+        run: |
+          differ=0
+          for f in $(git ls-files '*/testdata/environment.json'); do
+            cmp -s client/testdata/environment.json "$f" ||
+              { echo "$f differs from client/testdata/environment.json"; differ=1; }
+          done
+          exit $differ
 
   # Vet and test each module on the newest Go, and check that its generated
   # code and go.mod are what the protos and the imports make them.
