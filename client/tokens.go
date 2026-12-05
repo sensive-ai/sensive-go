@@ -111,12 +111,17 @@ func newTokenProvider(s identitySource, timeout time.Duration) *tokenProvider {
 // start fetches a platform's first token in the background, as the client
 // is made, so the first check does not wait for all of a fetch that may
 // load the platform's configuration and credentials first. Close waits for
-// it.
+// it as a check would, no longer than the timeout, whatever the platform
+// does with the context it is given.
 func (p *tokenProvider) start() {
 	if !p.holds {
 		return
 	}
-	p.retries.Go(func() { <-p.fetches.DoChan("", p.fetchOnce) })
+	p.retries.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+		defer cancel()
+		_, _ = p.current(ctx)
+	})
 }
 
 // bearer is the authorization metadata a check carries, "" for none. A

@@ -325,6 +325,27 @@ func TestAPlatformsFirstTokenIsFetchedBeforeTheFirstCheckAsksForIt(t *testing.T)
 	})
 }
 
+func TestClosingWaitsForTheFirstFetchNoLongerThanTheTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A platform that ignores its context, as a hung read does.
+		release := make(chan struct{})
+		p := provider(answeringWith(func(context.Context) (string, error) {
+			<-release
+			return "", errors.New("released")
+		}), "")
+		p.holds = true
+		p.start()
+
+		start := time.Now()
+		p.wait()
+		if waited := time.Since(start); waited != checkTimeout {
+			t.Errorf("Close waited %v for the first fetch, want the timeout, %v", waited, checkTimeout)
+		}
+		close(release)
+		synctest.Wait()
+	})
+}
+
 func TestACallerThatStopsWaitingIsNotTheSourceFailing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})

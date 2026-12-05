@@ -201,8 +201,9 @@ func newClient(s settings, opts ...grpc.DialOption) (*Client, error) {
 	return client, nil
 }
 
-// Close waits for the LOG_ONLY checks still in flight, each bounded by the
-// timeout, and releases the client's connection. A LOG_ONLY check asked for
+// Close waits for the LOG_ONLY checks still in flight, and for the fetch of
+// a platform's first token, each bounded by the timeout, and releases the
+// client's connection. A LOG_ONLY check asked for
 // once Close has begun is not sent; an ENFORCED one fails, and is DENY.
 func (c *Client) Close() error {
 	c.mu.Lock()
